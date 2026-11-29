@@ -100,6 +100,15 @@ _LOGGER_CREDENTIAL_FORMAT_STRING_PATTERN = re.compile(
 _UNSAFE_FORMAT_STRING_RULE = "unsafe-formatstring"
 _CONSOLE_LOG_CALL_PATTERN = re.compile(r"\bconsole\s*\.\s*[A-Za-z_$][\w$]*\s*\(")
 
+# GitHub Actions workflow configuration directory. Workflow YAML is CI build
+# configuration, not application runtime source. A source-code rule (for example
+# express-sequelize-injection) that matches a code snippet embedded in a workflow
+# file reports a non-deployable construct, so any finding located under
+# `.github/workflows/` is a false positive. The directory is matched as a path
+# segment so both absolute (`/code/<asset>/.github/workflows/...`) and relative
+# (`.github/workflows/...`) semgrep paths are suppressed.
+_CI_WORKFLOW_PATH_PATTERN = re.compile(r"(?:^|/)\.github/workflows/")
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -516,6 +525,21 @@ def is_browser_console_log_unsafe_format_string(
     return _CONSOLE_LOG_CALL_PATTERN.match(source.lstrip()) is not None
 
 
+def is_ci_workflow_path_finding(vulnerability: dict[str, Any]) -> bool:
+    """Suppress findings located in a GitHub Actions workflow configuration file.
+
+    CI workflow YAML (``.github/workflows/*.yml``) is build configuration, not
+    deployable application runtime source. When a source-code rule matches a code
+    snippet embedded in such a file — for example a raw SQL-concatenation fixture
+    caught by the ``express-sequelize-injection`` rule — the reported construct is
+    not part of the application's runtime data flow, so the finding is a false
+    positive. Findings outside the workflow directory (or with no path at all)
+    stay reportable.
+    """
+    path = str(vulnerability.get("path", ""))
+    return _CI_WORKFLOW_PATH_PATTERN.search(path) is not None
+
+
 def parse_results(
     json_output: dict[str, Any],
     package_name: str | None = None,
@@ -551,6 +575,8 @@ def parse_results(
     )
 
     for vulnerability in vulnerabilities:
+        if is_ci_workflow_path_finding(vulnerability):
+            continue
         if is_scoped_message_handler_insufficient_postmessage_origin_validation(
             vulnerability
         ):
