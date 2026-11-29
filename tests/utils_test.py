@@ -1264,7 +1264,7 @@ def testParseResults_whenConsoleSinkHasNoMobileContext_keepsFinding() -> None:
 # GitHub Actions workflow YAML (`.github/workflows/*.yml`) is CI build
 # configuration, not application runtime source. A source-code rule matching a
 # code snippet embedded in a workflow file reports a non-deployable construct, so
-# any finding located under `.github/workflows/` is suppressed regardless of rule.
+# only the confirmed express-sequelize-injection rule is suppressed there.
 EXPRESS_SEQUELIZE_INJECTION_LINES = (
     "models.sequelize.query(\"SELECT * FROM Products WHERE ((name LIKE '%'+criteria+"
     "'%' OR description LIKE '%'+criteria+'%') AND deletedAt IS NULL) ORDER BY name\")"
@@ -1354,3 +1354,36 @@ def testParseResults_whenRuntimeSourcePath_keepsFinding() -> None:
 
     assert len(result) == 1
     assert result[0].entry.title == "Express Sequelize Injection"
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "yaml.github-actions.security.run-shell-injection.run-shell-injection",
+        "yaml.github-actions.security.pull-request-target.pull-request-target",
+        "yaml.github-actions.security.allowed-permissions.allowed-permissions",
+        "generic.secrets.security.detected-private-key.detected-private-key",
+        "javascript.browser.security.some-other-rule",
+        "unknown-express-sequelize-injection",
+        "",
+    ],
+)
+def testParseResults_whenWorkflowSecurityOrUnknownRule_keepsFinding(
+    check_id: str,
+) -> None:
+    """Workflow security, secrets and unknown rules must remain reportable."""
+    vulnerability = _ci_workflow_vulnerability(
+        ".github/workflows/build.yml", check_id=check_id
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+
+
+def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
+    """A workflow path alone does not prove a finding is benign."""
+    vulnerability = _ci_workflow_vulnerability(".github/workflows/build.yml")
+    del vulnerability["check_id"]
+
+    assert utils.is_ci_workflow_path_finding(vulnerability) is False

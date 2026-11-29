@@ -100,14 +100,10 @@ _LOGGER_CREDENTIAL_FORMAT_STRING_PATTERN = re.compile(
 _UNSAFE_FORMAT_STRING_RULE = "unsafe-formatstring"
 _CONSOLE_LOG_CALL_PATTERN = re.compile(r"\bconsole\s*\.\s*[A-Za-z_$][\w$]*\s*\(")
 
-# GitHub Actions workflow configuration directory. Workflow YAML is CI build
-# configuration, not application runtime source. A source-code rule (for example
-# express-sequelize-injection) that matches a code snippet embedded in a workflow
-# file reports a non-deployable construct, so any finding located under
-# `.github/workflows/` is a false positive. The directory is matched as a path
-# segment so both absolute (`/code/<asset>/.github/workflows/...`) and relative
-# (`.github/workflows/...`) semgrep paths are suppressed.
+# Only the confirmed Express SQL snippet false positive is suppressed inside
+# workflow paths. Actions security rules, secrets and unknown rules stay reportable.
 _CI_WORKFLOW_PATH_PATTERN = re.compile(r"(?:^|/)\.github/workflows/")
+_CI_EMBEDDED_SOURCE_FP_RULE = "express-sequelize-injection"
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -526,16 +522,14 @@ def is_browser_console_log_unsafe_format_string(
 
 
 def is_ci_workflow_path_finding(vulnerability: dict[str, Any]) -> bool:
-    """Suppress findings located in a GitHub Actions workflow configuration file.
+    """Suppress the confirmed Express SQL snippet false positive in workflow files.
 
-    CI workflow YAML (``.github/workflows/*.yml``) is build configuration, not
-    deployable application runtime source. When a source-code rule matches a code
-    snippet embedded in such a file — for example a raw SQL-concatenation fixture
-    caught by the ``express-sequelize-injection`` rule — the reported construct is
-    not part of the application's runtime data flow, so the finding is a false
-    positive. Findings outside the workflow directory (or with no path at all)
-    stay reportable.
+    A workflow path alone does not establish a false positive. Preserve all other
+    rules, including GitHub Actions security rules and hardcoded-secret findings.
     """
+    rule = str(vulnerability.get("check_id", "")).split(".")[-1]
+    if rule != _CI_EMBEDDED_SOURCE_FP_RULE:
+        return False
     path = str(vulnerability.get("path", ""))
     return _CI_WORKFLOW_PATH_PATTERN.search(path) is not None
 
