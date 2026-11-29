@@ -100,6 +100,11 @@ _LOGGER_CREDENTIAL_FORMAT_STRING_PATTERN = re.compile(
 _UNSAFE_FORMAT_STRING_RULE = "unsafe-formatstring"
 _CONSOLE_LOG_CALL_PATTERN = re.compile(r"\bconsole\s*\.\s*[A-Za-z_$][\w$]*\s*\(")
 
+# Only the confirmed Express SQL snippet false positive is suppressed inside
+# workflow paths. Actions security rules, secrets and unknown rules stay reportable.
+_CI_WORKFLOW_PATH_PATTERN = re.compile(r"(?:^|/)\.github/workflows/")
+_CI_EMBEDDED_SOURCE_FP_RULE = "express-sequelize-injection"
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -516,6 +521,19 @@ def is_browser_console_log_unsafe_format_string(
     return _CONSOLE_LOG_CALL_PATTERN.match(source.lstrip()) is not None
 
 
+def is_ci_workflow_path_finding(vulnerability: dict[str, Any]) -> bool:
+    """Suppress the confirmed Express SQL snippet false positive in workflow files.
+
+    A workflow path alone does not establish a false positive. Preserve all other
+    rules, including GitHub Actions security rules and hardcoded-secret findings.
+    """
+    rule = str(vulnerability.get("check_id", "")).split(".")[-1]
+    if rule != _CI_EMBEDDED_SOURCE_FP_RULE:
+        return False
+    path = str(vulnerability.get("path", ""))
+    return _CI_WORKFLOW_PATH_PATTERN.search(path) is not None
+
+
 def parse_results(
     json_output: dict[str, Any],
     package_name: str | None = None,
@@ -551,6 +569,8 @@ def parse_results(
     )
 
     for vulnerability in vulnerabilities:
+        if is_ci_workflow_path_finding(vulnerability):
+            continue
         if is_scoped_message_handler_insufficient_postmessage_origin_validation(
             vulnerability
         ):

@@ -1259,3 +1259,131 @@ def testParseResults_whenConsoleSinkHasNoMobileContext_keepsFinding() -> None:
     )
 
     assert len(result) == 1
+
+
+# GitHub Actions workflow YAML (`.github/workflows/*.yml`) is CI build
+# configuration, not application runtime source. A source-code rule matching a
+# code snippet embedded in a workflow file reports a non-deployable construct, so
+# only the confirmed express-sequelize-injection rule is suppressed there.
+EXPRESS_SEQUELIZE_INJECTION_LINES = (
+    "models.sequelize.query(\"SELECT * FROM Products WHERE ((name LIKE '%'+criteria+"
+    "'%' OR description LIKE '%'+criteria+'%') AND deletedAt IS NULL) ORDER BY name\")"
+)
+
+
+def _ci_workflow_vulnerability(
+    path: str,
+    *,
+    check_id: str = ("javascript.sequelize.security.audit.express-sequelize-injection"),
+) -> dict[str, Any]:
+    """Build a semgrep finding located at the given path."""
+    lines = EXPRESS_SEQUELIZE_INJECTION_LINES
+    return {
+        "check_id": check_id,
+        "start": {"line": 5, "col": 28},
+        "end": {"line": 5, "col": len(lines.encode("utf-8")) + 28},
+        "extra": {
+            "message": "Detected a sequelize statement that is tainted by user-input.",
+            "lines": lines,
+            "metadata": {
+                "technology": ["express"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "fix": "",
+        },
+        "path": path,
+    }
+
+
+def testIsCiWorkflowPathFinding_whenAbsoluteWorkflowPath_returnsTrue() -> None:
+    """An absolute path under .github/workflows/ is the CI-config shape."""
+    vulnerability = _ci_workflow_vulnerability(
+        "/code/juice-shop_7fa89157baf0e75ba9147baf7c467eb719fba13d/"
+        ".github/workflows/Ostorlab_SAST.yml"
+    )
+
+    assert utils.is_ci_workflow_path_finding(vulnerability) is True
+
+
+def testIsCiWorkflowPathFinding_whenRelativeWorkflowPath_returnsTrue() -> None:
+    """A relative .github/workflows/ path is also suppressed."""
+    vulnerability = _ci_workflow_vulnerability(".github/workflows/Ostorlab_SAST.yml")
+
+    assert utils.is_ci_workflow_path_finding(vulnerability) is True
+
+
+def testIsCiWorkflowPathFinding_whenRuntimeSourcePath_returnsFalse() -> None:
+    """A real runtime source file stays reportable."""
+    vulnerability = _ci_workflow_vulnerability("routes/search.ts")
+
+    assert utils.is_ci_workflow_path_finding(vulnerability) is False
+
+
+def testIsCiWorkflowPathFinding_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _ci_workflow_vulnerability("routes/search.ts")
+    vulnerability["path"] = ""
+
+    assert utils.is_ci_workflow_path_finding(vulnerability) is False
+
+
+def testParseResults_whenWorkflowPath_suppressesFinding() -> None:
+    """The SQL-concatenation fixture in a workflow file is suppressed end to end."""
+    json_output = {
+        "path": "/code/juice-shop_7fa89157baf0e75ba9147baf7c467eb719fba13d",
+        "results": [
+            _ci_workflow_vulnerability(
+                "/code/juice-shop_7fa89157baf0e75ba9147baf7c467eb719fba13d/"
+                ".github/workflows/Ostorlab_SAST.yml"
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenRuntimeSourcePath_keepsFinding() -> None:
+    """A genuine finding in a runtime source file is still reported."""
+    json_output = {
+        "path": "/code/juice-shop_7fa89157baf0e75ba9147baf7c467eb719fba13d",
+        "results": [_ci_workflow_vulnerability("routes/search.ts")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Express Sequelize Injection"
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "yaml.github-actions.security.run-shell-injection.run-shell-injection",
+        "yaml.github-actions.security.pull-request-target.pull-request-target",
+        "yaml.github-actions.security.allowed-permissions.allowed-permissions",
+        "generic.secrets.security.detected-private-key.detected-private-key",
+        "javascript.browser.security.some-other-rule",
+        "unknown-express-sequelize-injection",
+        "",
+    ],
+)
+def testParseResults_whenWorkflowSecurityOrUnknownRule_keepsFinding(
+    check_id: str,
+) -> None:
+    """Workflow security, secrets and unknown rules must remain reportable."""
+    vulnerability = _ci_workflow_vulnerability(
+        ".github/workflows/build.yml", check_id=check_id
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+
+
+def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
+    """A workflow path alone does not prove a finding is benign."""
+    vulnerability = _ci_workflow_vulnerability(".github/workflows/build.yml")
+    del vulnerability["check_id"]
+
+    assert utils.is_ci_workflow_path_finding(vulnerability) is False
