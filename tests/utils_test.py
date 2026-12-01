@@ -1387,3 +1387,40 @@ def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
     del vulnerability["check_id"]
 
     assert utils.is_ci_workflow_path_finding(vulnerability) is False
+
+
+def testParseResults_whenFindingsAreInDifferentFiles_eachFindingKeepsItsOwnFile() -> (
+    None
+):
+    finding = {
+        "check_id": "python.lang.security.audit.eval-detected.eval-detected",
+        "start": {"line": 3, "col": 1},
+        "extra": {
+            "message": "Detected the use of eval().",
+            "metadata": {"impact": "MEDIUM", "technology": ["python"]},
+            "lines": "eval(user_input)",
+        },
+    }
+    json_output = {
+        "results": [
+            {**finding, "path": "src/first.py"},
+            {**finding, "path": "src/second.py"},
+        ]
+    }
+
+    vulnerabilities = list(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="abc123",
+        )
+    )
+
+    file_paths = [
+        vulnerability.vulnerability_location.to_dict()["metadata"][0]["value"]
+        for vulnerability in vulnerabilities
+        if vulnerability.vulnerability_location is not None
+    ]
+    assert file_paths == ["src/first.py", "src/second.py"]
+    assert "`src/second.py`" in vulnerabilities[1].technical_detail
+    assert vulnerabilities[0].vuln_dna != vulnerabilities[1].vuln_dna
