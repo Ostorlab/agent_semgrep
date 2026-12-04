@@ -1427,6 +1427,5 @@ def testParseResults_whenSameFindingOnTwoCommits_shouldKeepSameDnaAndCommitInLoc
     assert first.vuln_dna == second.vuln_dna
     assert "commit_hash" not in first.vuln_dna
     assert first.vulnerability_location is not None
-    assert (
-        first.vulnerability_location.to_dict()["repository"]["commit_hash"] == "a" * 40
-    )
+    repository = first.vulnerability_location.to_dict()["repository"]
+    assert isinstance(repository, dict) and repository["commit_hash"] == "a" * 40
