@@ -332,7 +332,7 @@ def _compute_vulnerability_dna(
     return json.dumps(dna_data, sort_keys=True)
 
 
-def _code_location(vulnerability: dict[str, Any]) -> str | None:
+def _get_code_location(vulnerability: dict[str, Any]) -> str | None:
     """Return the first matched line, trimmed, which points at the code of the finding in its file."""
     lines = vulnerability.get("extra", {}).get("lines")
     if not isinstance(lines, str):
@@ -619,7 +619,7 @@ def parse_results(
         if path is not None:
             vulnerability_location = _prepare_vulnerability_location(
                 file_path=path,
-                code_location=_code_location(vulnerability),
+                code_location=_get_code_location(vulnerability),
                 package_name=package_name,
                 bundle_id=bundle_id,
                 harmony_bundle_name=harmony_bundle_name,
