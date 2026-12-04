@@ -1387,3 +1387,46 @@ def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
     del vulnerability["check_id"]
 
     assert utils.is_ci_workflow_path_finding(vulnerability) is False
+
+
+def testParseResults_whenSameFindingOnTwoCommits_shouldKeepSameDnaAndCommitInLocation() -> (
+    None
+):
+    """The DNA ignores the commit so a finding split off by DNA still matches it on the next PR commit."""
+    json_output: dict[str, Any] = {
+        "results": [
+            {
+                "check_id": "python.lang.security.audit.formatted-sql-query.formatted-sql-query",
+                "path": "api/users.py",
+                "start": {"line": 10, "col": 1},
+                "end": {"line": 10, "col": 40},
+                "extra": {
+                    "message": "Detected possible formatted SQL query.",
+                    "metadata": {"impact": "HIGH"},
+                    "lines": "cursor.execute(query % user_id)",
+                },
+            }
+        ]
+    }
+
+    first = next(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="a" * 40,
+        )
+    )
+    second = next(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="b" * 40,
+        )
+    )
+
+    assert first.vuln_dna == second.vuln_dna
+    assert "commit_hash" not in first.vuln_dna
+    assert first.vulnerability_location is not None
+    assert (
+        first.vulnerability_location.to_dict()["repository"]["commit_hash"] == "a" * 40
+    )
