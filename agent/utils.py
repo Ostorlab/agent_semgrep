@@ -326,6 +326,15 @@ def _compute_vulnerability_dna(
 
     if vulnerability_location is not None:
         location_dict: dict[str, Any] = vulnerability_location.to_dict()
+        if "repository" in location_dict:
+            location_dict = {
+                **location_dict,
+                "repository": {
+                    k: v
+                    for k, v in location_dict["repository"].items()
+                    if k != "commit_hash"
+                },
+            }
         sorted_location_dict = _sort_dict(location_dict)
         dna_data["location"] = sorted_location_dict
 

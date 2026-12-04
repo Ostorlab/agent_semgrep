@@ -915,3 +915,42 @@ def testAgentSemgrep_whenFilePathIsExcluded_notProcessMessage(
     assert get_content_mock.call_count == 0
     assert run_analysis_mock.call_count == 0
     assert len(agent_mock) == 0
+
+
+def testProcess_whenRepositoryCheckoutChangesCommit_keepsDnaAndReportsEachCommit(
+    test_agent: semgrep_agent.SemgrepAgent,
+    agent_mock: list[message.Message],
+    agent_persist_mock: dict[str | bytes, str | bytes],
+    mocker: plugin.MockerFixture,
+) -> None:
+    del agent_persist_mock
+    commits = ["a" * 40, "b" * 40]
+    outputs = []
+    for commit_hash in commits:
+        json_output = json.loads(JSON_OUTPUT)
+        json_output["results"][0]["path"] = (
+            f"{semgrep_agent.ASSETS_CODE_PATH}/repo_{commit_hash}/api/users.py"
+        )
+        outputs.append((json.dumps(json_output).encode(), EMPTY_ERROR_MESSAGE))
+    mocker.patch("agent.semgrep_agent._run_analysis", side_effect=outputs)
+
+    for commit_hash in commits:
+        test_agent.process(
+            message.Message.from_data(
+                "v3.asset.repository",
+                data={
+                    "repository_url": "https://github.com/org/repo.git",
+                    "commit_hash": commit_hash,
+                    "provider": "GITHUB",
+                },
+            )
+        )
+
+    assert len(agent_mock) == 2
+    findings = [finding.data for finding in agent_mock]
+    assert findings[0]["dna"] == findings[1]["dna"]
+    for finding, commit_hash in zip(findings, commits):
+        location = finding["vulnerability_location"]
+        assert location["repository"]["commit_hash"] == commit_hash
+        assert location["metadata"][0]["value"] == "api/users.py"
+        assert f"repo_{commit_hash}" not in finding["dna"]
