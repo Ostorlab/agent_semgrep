@@ -341,8 +341,18 @@ def _compute_vulnerability_dna(
     return json.dumps(dna_data, sort_keys=True)
 
 
+def _get_code_location(vulnerability: dict[str, Any]) -> str | None:
+    """Return the first matched line, trimmed, which points at the code of the finding in its file."""
+    lines = vulnerability.get("extra", {}).get("lines")
+    if not isinstance(lines, str):
+        return None
+    first_line = next(iter(lines.strip().splitlines()), "").strip()[:LINE_SIZE_MAX]
+    return first_line if first_line != "" else None
+
+
 def _prepare_vulnerability_location(
     file_path: str,
+    code_location: str | None = None,
     package_name: str | None = None,
     bundle_id: str | None = None,
     harmony_bundle_name: str | None = None,
@@ -351,7 +361,7 @@ def _prepare_vulnerability_location(
     provider: str | None = None,
     archive_content_url: str | None = None,
 ) -> vulnerability_mixin.VulnerabilityLocation | None:
-    """Prepare a `VulnerabilityLocation` with store asset and file path metadata."""
+    """Prepare a `VulnerabilityLocation` with store asset, file path and code location metadata."""
     if (
         bundle_id is None
         and package_name is None
@@ -378,15 +388,20 @@ def _prepare_vulnerability_location(
             content_url=archive_content_url
         )
 
-    return vulnerability_mixin.VulnerabilityLocation(
-        asset=asset,
-        metadata=[
+    metadata = [
+        vulnerability_mixin.VulnerabilityLocationMetadata(
+            metadata_type=vulnerability_mixin.MetadataType.FILE_PATH,
+            value=file_path,
+        )
+    ]
+    if code_location is not None:
+        metadata.append(
             vulnerability_mixin.VulnerabilityLocationMetadata(
-                metadata_type=vulnerability_mixin.MetadataType.FILE_PATH,
-                value=file_path,
+                metadata_type=vulnerability_mixin.MetadataType.CODE_LOCATION,
+                value=code_location,
             )
-        ],
-    )
+        )
+    return vulnerability_mixin.VulnerabilityLocation(asset=asset, metadata=metadata)
 
 
 def is_scoped_message_handler_insufficient_postmessage_origin_validation(
@@ -613,6 +628,7 @@ def parse_results(
         if vulnerability_path is not None:
             vulnerability_location = _prepare_vulnerability_location(
                 file_path=vulnerability_path,
+                code_location=_get_code_location(vulnerability),
                 package_name=package_name,
                 bundle_id=bundle_id,
                 harmony_bundle_name=harmony_bundle_name,

@@ -185,7 +185,7 @@ def testAgentSemgrep_whenAnalysisRunsWithoutErrors_emitsBackVulnerability(
     assert vuln["vulnerability_location"]["android_store"]["package_name"] == "a.b.c"
     assert vuln["dna"] == (
         '{"lines": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');", "location": {"android_store": '
-        '{"package_name": "a.b.c"}, "metadata": [{"type": "FILE_PATH", "value": "tests/files/vulnerable.java"}]}, '
+        '{"package_name": "a.b.c"}, "metadata": [{"type": "CODE_LOCATION", "value": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');"}, {"type": "FILE_PATH", "value": "tests/files/vulnerable.java"}]}, '
         '"title": "Cbc Padding Oracle"}'
     )
 
@@ -259,7 +259,7 @@ def testAgentSemgrep_whenAnalysisRunsWithoutPathWithoutErrors_emitsBackVulnerabi
     )
     assert vuln["dna"] == (
         '{"lines": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');", "location": {"android_store":'
-        ' {"package_name": "a.b.c"}, "metadata": [{"type": "FILE_PATH", "value": "/tmp/tmpza6g8qu0.java"}]}, "tit'
+        ' {"package_name": "a.b.c"}, "metadata": [{"type": "CODE_LOCATION", "value": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');"}, {"type": "FILE_PATH", "value": "/tmp/tmpza6g8qu0.java"}]}, "tit'
         'le": "Cbc Padding Oracle"}'
     )
 
@@ -444,7 +444,7 @@ def testAgentSemgrep_whenIosAsset_addsIosAssetToVulnLocation(
     assert vuln["vulnerability_location"]["ios_store"]["bundle_id"] == "a.b.c"
     assert vuln["dna"] == (
         '{"lines": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');", "location": {"ios_store": '
-        '{"bundle_id": "a.b.c"}, "metadata": [{"type": "FILE_PATH", "value": "tests/files/vulnerable.java"}]}, '
+        '{"bundle_id": "a.b.c"}, "metadata": [{"type": "CODE_LOCATION", "value": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');"}, {"type": "FILE_PATH", "value": "tests/files/vulnerable.java"}]}, '
         '"title": "Cbc Padding Oracle"}'
     )
 
@@ -479,7 +479,7 @@ def testAgentSemgrep_whenHarmonyOSAsset_addsHarmonyOSAssetToVulnLocation(
     assert vuln["vulnerability_location"]["harmonyos_store"]["bundle_name"] == "a.b.c"
     assert vuln["dna"] == (
         '{"lines": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');", "location": {"harmonyos_store": '
-        '{"bundle_name": "a.b.c"}, "metadata": [{"type": "FILE_PATH", "value": "tests/files/vulnerable.java"}]}, '
+        '{"bundle_name": "a.b.c"}, "metadata": [{"type": "CODE_LOCATION", "value": "Cipher cipher = Cipher.getInstance(\'AES/CBC/PKCS5Padding\');"}, {"type": "FILE_PATH", "value": "tests/files/vulnerable.java"}]}, '
         '"title": "Cbc Padding Oracle"}'
     )
 
