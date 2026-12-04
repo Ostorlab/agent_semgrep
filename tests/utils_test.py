@@ -6,6 +6,9 @@ import pytest
 import requests
 import requests_mock as reqs_mock
 from ostorlab.agent.message import message as m
+from ostorlab.agent.mixins import (
+    agent_report_vulnerability_mixin as vulnerability_mixin,
+)
 
 from agent import utils
 
@@ -1379,6 +1382,55 @@ def testParseResults_whenWorkflowSecurityOrUnknownRule_keepsFinding(
     result = list(utils.parse_results({"results": [vulnerability]}))
 
     assert len(result) == 1
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected_code_location"),
+    [
+        (
+            "    cursor.execute(query % user_id)\n    conn.commit()\n",
+            "cursor.execute(query % user_id)",
+        ),
+        ("   \n", None),
+    ],
+)
+def testParseResults_whenRepositoryFinding_addsFirstMatchedLineAsCodeLocation(
+    lines: str, expected_code_location: str | None
+) -> None:
+    """The PR comment job looks for this code in the PR's files to put its line comment on the right line."""
+    json_output = {
+        "results": [
+            {
+                "check_id": "python.lang.security.audit.formatted-sql-query",
+                "path": "api/users.py",
+                "start": {"line": 10, "col": 1},
+                "end": {"line": 11, "col": 18},
+                "extra": {
+                    "message": "Detected possible formatted SQL query.",
+                    "metadata": {"impact": "HIGH"},
+                    "lines": lines,
+                },
+            }
+        ]
+    }
+
+    vulnerability = next(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="a" * 40,
+        )
+    )
+
+    assert vulnerability.vulnerability_location is not None
+    code_locations = [
+        metadata.value
+        for metadata in vulnerability.vulnerability_location.metadata
+        if metadata.metadata_type == vulnerability_mixin.MetadataType.CODE_LOCATION
+    ]
+    assert code_locations == (
+        [expected_code_location] if expected_code_location is not None else []
+    )
 
 
 def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
