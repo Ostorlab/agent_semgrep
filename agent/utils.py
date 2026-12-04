@@ -337,7 +337,7 @@ def _get_code_location(vulnerability: dict[str, Any]) -> str | None:
     lines = vulnerability.get("extra", {}).get("lines")
     if not isinstance(lines, str):
         return None
-    first_line = next(iter(lines.strip().splitlines()), "").strip()
+    first_line = next(iter(lines.strip().splitlines()), "").strip()[:LINE_SIZE_MAX]
     return first_line if first_line != "" else None
 
 

@@ -1392,6 +1392,7 @@ def testParseResults_whenWorkflowSecurityOrUnknownRule_keepsFinding(
             "cursor.execute(query % user_id)",
         ),
         ("   \n", None),
+        ("x" * (utils.LINE_SIZE_MAX + 1), "x" * utils.LINE_SIZE_MAX),
     ],
 )
 def testParseResults_whenRepositoryFinding_addsFirstMatchedLineAsCodeLocation(
