@@ -1397,7 +1397,7 @@ def testParseResults_whenWorkflowSecurityOrUnknownRule_keepsFinding(
 def testParseResults_whenRepositoryFinding_addsFirstMatchedLineAsCodeLocation(
     lines: str, expected_code_location: str | None
 ) -> None:
-    """The PR comment job looks for this code in the PR's files to put its line comment on the right line."""
+    """The first matched line locates the code of the finding in its file."""
     json_output = {
         "results": [
             {

@@ -333,7 +333,7 @@ def _compute_vulnerability_dna(
 
 
 def _code_location(vulnerability: dict[str, Any]) -> str | None:
-    """Return the first matched line, trimmed: the code the PR comment job looks for to find the line."""
+    """Return the first matched line, trimmed, which points at the code of the finding in its file."""
     lines = vulnerability.get("extra", {}).get("lines")
     if not isinstance(lines, str):
         return None
