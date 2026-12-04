@@ -1,5 +1,6 @@
 """Unittests for Semgrep agent."""
 
+import json
 import subprocess
 
 from ostorlab.agent.message import message
@@ -587,6 +588,30 @@ def testAgentSemgrep_whenRepositoryArchiveAsset_emitsBackVulnerabilityWithReposi
     assert isinstance(metadata, list)
     assert metadata[0]["type"] == "FILE_PATH"
     assert metadata[0]["value"] == "/tmp/tmpza6g8qu0.java"
+
+
+def testProcess_whenRepositoryFindingIsUnderCheckoutDirectory_reportsRepositoryRelativePath(
+    test_agent: semgrep_agent.SemgrepAgent,
+    agent_mock: list[message.Message],
+    agent_persist_mock: dict[str | bytes, str | bytes],
+    repository_asset_message: message.Message,
+    repository_commit_hash: str,
+    mocker: plugin.MockerFixture,
+) -> None:
+    del agent_persist_mock
+    checkout_path = f"{semgrep_agent.ASSETS_CODE_PATH}/repo_{repository_commit_hash}"
+    json_output = json.loads(JSON_OUTPUT)
+    json_output["results"][0]["path"] = f"{checkout_path}/src/Crypto.java"
+    mocker.patch(
+        "agent.semgrep_agent._run_analysis",
+        return_value=(json.dumps(json_output).encode(), EMPTY_ERROR_MESSAGE),
+    )
+
+    test_agent.process(repository_asset_message)
+
+    vuln = agent_mock[0].data
+    assert vuln["vulnerability_location"]["metadata"][0]["value"] == "src/Crypto.java"
+    assert checkout_path not in vuln["technical_detail"]
 
 
 def testProcess_whenRepositoryArchiveAssetWithoutContentUrl_shouldNotScan(

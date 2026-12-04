@@ -598,12 +598,12 @@ def parse_results(
             for value in metadata.get("references", [])
         }
 
+        vulnerability_path = path or vulnerability.get("path")
         technical_detail = construct_technical_detail(vulnerability, path)
-        path = path or vulnerability.get("path")
         vulnerability_location = None
-        if path is not None:
+        if vulnerability_path is not None:
             vulnerability_location = _prepare_vulnerability_location(
-                file_path=path,
+                file_path=vulnerability_path,
                 package_name=package_name,
                 bundle_id=bundle_id,
                 harmony_bundle_name=harmony_bundle_name,
