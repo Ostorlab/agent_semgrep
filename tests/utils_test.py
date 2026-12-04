@@ -1392,7 +1392,7 @@ def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
 def testParseResults_whenSameFindingOnTwoCommits_shouldKeepSameDnaAndCommitInLocation() -> (
     None
 ):
-    """The DNA ignores the commit so a finding split off by DNA still matches it on the next PR commit."""
+    """The DNA ignores the commit, so the same finding keeps its DNA across commits."""
     json_output: dict[str, Any] = {
         "results": [
             {
