@@ -226,6 +226,10 @@ class SemgrepAgent(agent.Agent, agent_report_vulnerability_mixin.AgentReportVuln
             return None
 
         json_output: dict[str, Any] = json.loads(stdout)
+        checkout_prefix = f"{repository_code_path}{os.sep}"
+        for result in json_output.get("results", []):
+            if isinstance(result.get("path"), str):
+                result["path"] = result["path"].removeprefix(checkout_prefix)
         logger.debug("Repository scan completed without errors.")
         return json_output
 

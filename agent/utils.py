@@ -326,6 +326,15 @@ def _compute_vulnerability_dna(
 
     if vulnerability_location is not None:
         location_dict: dict[str, Any] = vulnerability_location.to_dict()
+        if "repository" in location_dict:
+            location_dict = {
+                **location_dict,
+                "repository": {
+                    k: v
+                    for k, v in location_dict["repository"].items()
+                    if k != "commit_hash"
+                },
+            }
         sorted_location_dict = _sort_dict(location_dict)
         dna_data["location"] = sorted_location_dict
 
@@ -613,12 +622,12 @@ def parse_results(
             for value in metadata.get("references", [])
         }
 
+        vulnerability_path = path or vulnerability.get("path")
         technical_detail = construct_technical_detail(vulnerability, path)
-        path = path or vulnerability.get("path")
         vulnerability_location = None
-        if path is not None:
+        if vulnerability_path is not None:
             vulnerability_location = _prepare_vulnerability_location(
-                file_path=path,
+                file_path=vulnerability_path,
                 code_location=_get_code_location(vulnerability),
                 package_name=package_name,
                 bundle_id=bundle_id,

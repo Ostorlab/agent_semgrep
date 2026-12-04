@@ -1440,3 +1440,82 @@ def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
     del vulnerability["check_id"]
 
     assert utils.is_ci_workflow_path_finding(vulnerability) is False
+
+
+def testParseResults_whenSameFindingOnTwoCommits_shouldKeepSameDnaAndCommitInLocation() -> (
+    None
+):
+    """The DNA ignores the commit, so the same finding keeps its DNA across commits."""
+    json_output: dict[str, Any] = {
+        "results": [
+            {
+                "check_id": "python.lang.security.audit.formatted-sql-query.formatted-sql-query",
+                "path": "api/users.py",
+                "start": {"line": 10, "col": 1},
+                "end": {"line": 10, "col": 40},
+                "extra": {
+                    "message": "Detected possible formatted SQL query.",
+                    "metadata": {"impact": "HIGH"},
+                    "lines": "cursor.execute(query % user_id)",
+                },
+            }
+        ]
+    }
+
+    first = next(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="a" * 40,
+        )
+    )
+    second = next(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="b" * 40,
+        )
+    )
+
+    assert first.vuln_dna == second.vuln_dna
+    assert "commit_hash" not in first.vuln_dna
+    assert first.vulnerability_location is not None
+    repository = first.vulnerability_location.to_dict()["repository"]
+    assert isinstance(repository, dict) and repository["commit_hash"] == "a" * 40
+
+
+def testParseResults_whenFindingsAreInDifferentFiles_eachFindingKeepsItsOwnFile() -> (
+    None
+):
+    finding = {
+        "check_id": "python.lang.security.audit.eval-detected.eval-detected",
+        "start": {"line": 3, "col": 1},
+        "extra": {
+            "message": "Detected the use of eval().",
+            "metadata": {"impact": "MEDIUM", "technology": ["python"]},
+            "lines": "eval(user_input)",
+        },
+    }
+    json_output = {
+        "results": [
+            {**finding, "path": "src/first.py"},
+            {**finding, "path": "src/second.py"},
+        ]
+    }
+
+    vulnerabilities = list(
+        utils.parse_results(
+            json_output,
+            repository_url="https://github.com/org/repo.git",
+            commit_hash="abc123",
+        )
+    )
+
+    file_paths = [
+        vulnerability.vulnerability_location.to_dict()["metadata"][0]["value"]
+        for vulnerability in vulnerabilities
+        if vulnerability.vulnerability_location is not None
+    ]
+    assert file_paths == ["src/first.py", "src/second.py"]
+    assert "`src/second.py`" in vulnerabilities[1].technical_detail
+    assert vulnerabilities[0].vuln_dna != vulnerabilities[1].vuln_dna
