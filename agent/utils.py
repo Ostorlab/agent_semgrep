@@ -62,7 +62,8 @@ _MESSAGE_TELEMETRY_PUSH_PATTERN = re.compile(
 _MESSAGE_TELEMETRY_SINK_PATTERN = re.compile(
     r"(?:\.\s*(?:innerHTML|outerHTML|srcdoc|src|href)"
     r"|\[\s*[\"'](?:innerHTML|outerHTML|srcdoc|src|href)[\"']\s*\]"
-    r"|(?:window|document)\s*\.\s*location)"
+    r"|(?:[A-Za-z_$][\w$]*\s*\.\s*)?location(?:\s*\.\s*[A-Za-z_$][\w$]*)?"
+    r"|(?:window|document)\s*\.\s*cookie)"
     r"\s*(?:[+\-/%^]|\*\*?|&&?|\|\|?|<<|>>>?|\?\?)?="
     r"|insertAdjacentHTML\(|document\s*\.\s*write\(|eval\("
     r"|location\s*\.\s*assign\(|location\s*\.\s*replace\("
@@ -78,12 +79,15 @@ _MESSAGE_TELEMETRY_SINK_PATTERN = re.compile(
 # rule claims. A handler that also flows message data into a dangerous sink stays
 # reported.
 _MESSAGE_LISTENER_PATTERN = re.compile(
-    r"""addEventListener\s*\(\s*["']message["']""",
+    r"""addEventListener\s*\(\s*["']message["']\s*,\s*"""
+    r"""(?:\(\s*(?P<wrapped>[A-Za-z_$][\w$]*)\s*\)|(?P<bare>[A-Za-z_$][\w$]*))\s*=>\s*\{""",
     re.DOTALL,
 )
 _MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN = re.compile(
-    r"""\b[A-Za-z_$][\w$]*\s*\.\s*data\s*(?:===|==|!==|!=)\s*["'][^"'\n]*["']"""
-    r"""|["'][^"'\n]*["']\s*(?:===|==|!==|!=)\s*[A-Za-z_$][\w$]*\s*\.\s*data\b"""
+    r"""\bif\s*\(\s*(?:"""
+    r"""(?P<left>[A-Za-z_$][\w$]*)\s*\.\s*data\s*(?:===|==|!==|!=)\s*["'][^"'\n]*["']"""
+    r"""|["'][^"'\n]*["']\s*(?:===|==|!==|!=)\s*(?P<right>[A-Za-z_$][\w$]*)\s*\.\s*data"""
+    r""")\s*\)\s*\{"""
 )
 _MESSAGE_STYLE_DISPLAY_PATTERN = re.compile(
     r"""\.style\s*(?:\.\s*display|\[\s*["']display["']\s*\])\s*=\s*["'][^"'\n]*["']"""
@@ -489,13 +493,26 @@ def is_close_iframe_handler_insufficient_postmessage_origin_validation(
     if lines is None:
         return False
     lines = str(lines)
-    if _MESSAGE_LISTENER_PATTERN.search(lines) is None:
+    listener = _MESSAGE_LISTENER_PATTERN.search(lines)
+    if listener is None:
         return False
-    if _MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN.search(lines) is None:
+    event_name = listener.group("wrapped") or listener.group("bare")
+    if _MESSAGE_TELEMETRY_SINK_PATTERN.search(lines) is not None:
         return False
-    if _MESSAGE_STYLE_DISPLAY_PATTERN.search(lines) is None:
-        return False
-    return _MESSAGE_TELEMETRY_SINK_PATTERN.search(lines) is None
+    for guard in _MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN.finditer(
+        lines, listener.end()
+    ):
+        if (guard.group("left") or guard.group("right")) != event_name:
+            continue
+        branch_end = lines.find("}", guard.end())
+        if branch_end < 0:
+            continue
+        if (
+            _MESSAGE_STYLE_DISPLAY_PATTERN.search(lines, guard.end(), branch_end)
+            is not None
+        ):
+            return True
+    return False
 
 
 def is_constant_payload_wildcard_postmessage(

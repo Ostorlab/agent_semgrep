@@ -1559,7 +1559,7 @@ def testParseResults_whenCloseIframeHandler_emitsNoVulnerability() -> None:
         'if (event.data === "CLOSE_IFRAME") {',
         'if (event.data == "CLOSE_IFRAME") {',
         "if ('CLOSE_IFRAME' === event.data) {",
-        'if (msg.data !== "CLOSE_IFRAME") return;',
+        'if (event.data !== "CLOSE_IFRAME") {',
     ],
 )
 def testIsCloseIframeHandler_whenConstantMessageGuard_returnsTrue(guard: str) -> None:
@@ -1586,6 +1586,51 @@ def testIsCloseIframeHandler_whenDataReachesSink_returnsFalse() -> None:
 });"""
     vulnerability = _postmessage_origin_vulnerability(lines)
 
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsCloseIframeHandler_whenUnrelatedGuardTogglesDisplay_returnsFalse() -> None:
+    lines = """window.addEventListener("message", (event) => {
+    if (config.data === "OPEN") {
+        document.querySelector(".iframe_outer").style.display = "none";
+    }
+    document.querySelector("#out").innerHTML = event.data.value;
+});"""
+    vulnerability = _postmessage_origin_vulnerability(lines)
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsCloseIframeHandler_whenUnrelatedGuardHasNoSink_returnsFalse() -> None:
+    lines = """window.addEventListener("message", (event) => {
+    if (config.data === "OPEN") {
+        document.querySelector(".iframe_outer").style.display = "none";
+    }
+});"""
+    vulnerability = _postmessage_origin_vulnerability(lines)
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsCloseIframeHandler_whenDisplayOutsideGuard_returnsFalse() -> None:
+    lines = """window.addEventListener("message", (event) => {
+    if (event.data === "OPEN") { console.log("open"); }
+    document.querySelector(".iframe_outer").style.display = "none";
+});"""
+    vulnerability = _postmessage_origin_vulnerability(lines)
     assert (
         utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
             vulnerability
@@ -1673,6 +1718,13 @@ def testIsCloseIframeHandler_whenLinesMissing_returnsFalse() -> None:
         "document.write(e.data.apsOmsdkLog);",
         "window.location.href = e.data.url;",
         "window.location = e.data.url;",
+        "location = e.data.url;",
+        "location.search = e.data.url;",
+        "location.hash = e.data.url;",
+        "parent.location = e.data.url;",
+        "top.location.pathname = e.data.url;",
+        "frame.contentWindow.location = e.data.url;",
+        "document.cookie = e.data.cookie;",
         "document.location = e.data.url;",
         "location.assign(e.data.url);",
         "location.replace(e.data.url);",
