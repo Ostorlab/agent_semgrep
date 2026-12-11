@@ -1519,3 +1519,187 @@ def testParseResults_whenFindingsAreInDifferentFiles_eachFindingKeepsItsOwnFile(
     assert file_paths == ["src/first.py", "src/second.py"]
     assert "`src/second.py`" in vulnerabilities[1].technical_detail
     assert vulnerabilities[0].vuln_dna != vulnerabilities[1].vuln_dna
+
+
+CLOSE_IFRAME_HANDLER_LINES = """window.addEventListener("message", (event) => {
+    console.log("Iframe received:", event.data);
+
+    if (event.data === "CLOSE_IFRAME") {
+        document.querySelector(".iframe_outer").style.display = "none";
+        console.log("Iframe closed by child request");
+    }
+});"""
+
+
+def testIsCloseIframeHandler_whenFixedCommandHidesIframe_returnsTrue() -> None:
+    """A message listener that only hides an iframe on a fixed command is benign."""
+    vulnerability = _postmessage_origin_vulnerability(CLOSE_IFRAME_HANDLER_LINES)
+
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is True
+    )
+
+
+def testParseResults_whenCloseIframeHandler_emitsNoVulnerability() -> None:
+    """The close-iframe listener FP is suppressed end to end."""
+    json_output = {
+        "path": "/code/dashboard.js",
+        "results": [_postmessage_origin_vulnerability(CLOSE_IFRAME_HANDLER_LINES)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        'if (event.data === "CLOSE_IFRAME") {',
+        'if (event.data == "CLOSE_IFRAME") {',
+        "if ('CLOSE_IFRAME' === event.data) {",
+        'if (msg.data !== "CLOSE_IFRAME") return;',
+    ],
+)
+def testIsCloseIframeHandler_whenConstantMessageGuard_returnsTrue(guard: str) -> None:
+    """Any fixed string-literal comparison of the message data is the benign guard."""
+    lines = CLOSE_IFRAME_HANDLER_LINES.replace(
+        'if (event.data === "CLOSE_IFRAME") {', guard
+    )
+    vulnerability = _postmessage_origin_vulnerability(lines)
+
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is True
+    )
+
+
+def testIsCloseIframeHandler_whenDataReachesSink_returnsFalse() -> None:
+    """A handler writing message data into the DOM is still reported."""
+    lines = """window.addEventListener("message", (event) => {
+    if (event.data === "CLOSE_IFRAME") {
+        document.querySelector(".iframe_outer").innerHTML = event.data.html;
+    }
+});"""
+    vulnerability = _postmessage_origin_vulnerability(lines)
+
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testParseResults_whenCloseIframeHandlerReachesSink_emitsVulnerability() -> None:
+    """A genuine postmessage XSS handler is still reported."""
+    lines = """window.addEventListener("message", (event) => {
+    if (event.data === "CLOSE_IFRAME") {
+        document.querySelector(".iframe_outer").innerHTML = event.data.html;
+    }
+});"""
+    json_output = {
+        "path": "/code/app.js",
+        "results": [_postmessage_origin_vulnerability(lines)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Insufficient Postmessage Origin Validation"
+
+
+def testIsCloseIframeHandler_whenDisplaySetFromData_returnsFalse() -> None:
+    """A handler without a fixed-command guard stays reportable even when it hides UI."""
+    lines = """window.addEventListener("message", (event) => {
+    document.querySelector(".iframe_outer").style.display = event.data.display;
+});"""
+    vulnerability = _postmessage_origin_vulnerability(lines)
+
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsCloseIframeHandler_whenOtherRule_returnsFalse() -> None:
+    """The filter never suppresses a different check id."""
+    vulnerability = _postmessage_origin_vulnerability(
+        CLOSE_IFRAME_HANDLER_LINES,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsCloseIframeHandler_whenLinesMissing_returnsFalse() -> None:
+    """A finding without matched lines is never suppressed."""
+    vulnerability = {"check_id": _POSTMESSAGE_ORIGIN_VALIDATION_CHECK_ID}
+
+    assert (
+        utils.is_close_iframe_handler_insufficient_postmessage_origin_validation(
+            vulnerability
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "sink",
+    [
+        'document.getElementById("log").innerHTML = e.data.apsOmsdkLog;',
+        'element["innerHTML"] = e.data.apsOmsdkLog;',
+        'element["outerHTML"] = e.data.apsOmsdkLog;',
+        'element["srcdoc"] = e.data.html;',
+        'element["src"] = e.data.url;',
+        'element["href"] = e.data.url;',
+        "link.href = e.data.url;",
+        "element.innerHTML += e.data.apsOmsdkLog;",
+        'element["innerHTML"] += e.data.apsOmsdkLog;',
+        'element["srcdoc"] ||= e.data.html;',
+        "link.href ??= e.data.url;",
+        "window.location += e.data.url;",
+        "eval(e.data.apsOmsdkLog);",
+        "document.write(e.data.apsOmsdkLog);",
+        "window.location.href = e.data.url;",
+        "window.location = e.data.url;",
+        "document.location = e.data.url;",
+        "location.assign(e.data.url);",
+        "location.replace(e.data.url);",
+        'element.insertAdjacentHTML("beforeend", e.data.apsOmsdkLog);',
+        "frame.src = e.data.url;",
+        "setTimeout(e.data.apsOmsdkLog, 0);",
+        "Function(e.data.apsOmsdkLog)();",
+        "new Function(e.data.apsOmsdkLog)();",
+        'element.setAttribute("src", e.data.url);',
+        "window.open(e.data.url);",
+    ],
+)
+def testParseResults_whenCloseIframeHandlerAlsoContainsSink_keepsFinding(
+    sink: str,
+) -> None:
+    lines = CLOSE_IFRAME_HANDLER_LINES.replace(
+        'document.querySelector(".iframe_outer").style.display = "none";',
+        f'document.querySelector(".iframe_outer").style.display = "none";\n    {sink}',
+    )
+    result = list(
+        utils.parse_results(
+            {
+                "path": "/code/app.js",
+                "results": [_postmessage_origin_vulnerability(lines)],
+            }
+        )
+    )
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Insufficient Postmessage Origin Validation"

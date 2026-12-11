@@ -70,6 +70,24 @@ _MESSAGE_TELEMETRY_SINK_PATTERN = re.compile(
     r"|\bnew\s*Function\(|\bFunction\(|\.\s*setAttribute\s*\(|\.\s*html\(",
     re.DOTALL,
 )
+# Benign iframe-hide message listener: the handler reacts to one fixed command - a
+# string-literal comparison of the message data, such as
+# `event.data === "CLOSE_IFRAME"` - and only toggles an element's visibility with a
+# `style.display` assignment (hiding an iframe). No message data reaches a DOM,
+# navigation or eval sink, so the missing origin check cannot produce the XSS the
+# rule claims. A handler that also flows message data into a dangerous sink stays
+# reported.
+_MESSAGE_LISTENER_PATTERN = re.compile(
+    r"""addEventListener\s*\(\s*["']message["']""",
+    re.DOTALL,
+)
+_MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN = re.compile(
+    r"""\b[A-Za-z_$][\w$]*\s*\.\s*data\s*(?:===|==|!==|!=)\s*["'][^"'\n]*["']"""
+    r"""|["'][^"'\n]*["']\s*(?:===|==|!==|!=)\s*[A-Za-z_$][\w$]*\s*\.\s*data\b"""
+)
+_MESSAGE_STYLE_DISPLAY_PATTERN = re.compile(
+    r"""\.style\s*(?:\.\s*display|\[\s*["']display["']\s*\])\s*=\s*["'][^"'\n]*["']"""
+)
 
 # Upstream semgrep JS browser audit rule `wildcard-postmessage-configuration`
 # (id javascript.browser.security.wildcard-postmessage-configuration) flags ANY
@@ -450,6 +468,36 @@ def is_telemetry_listener_insufficient_postmessage_origin_validation(
     return _MESSAGE_TELEMETRY_SINK_PATTERN.search(lines) is None
 
 
+def is_close_iframe_handler_insufficient_postmessage_origin_validation(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a message listener that only hides an element on a fixed command.
+
+    The flagged handler reacts to a single fixed command - a string-literal
+    comparison of the message data, such as ``event.data === "CLOSE_IFRAME"`` -
+    and only toggles an element's visibility with a ``style.display`` assignment
+    (for example hiding an iframe). No message data reaches a DOM, navigation or
+    eval sink, so the missing origin check is not exploitable. A handler that
+    also flows message data into a dangerous sink is still reported.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _INSUFFICIENT_POSTMESSAGE_ORIGIN_VALIDATION_RULE
+    ):
+        return False
+    lines = vulnerability.get("extra", {}).get("lines")
+    if lines is None:
+        return False
+    lines = str(lines)
+    if _MESSAGE_LISTENER_PATTERN.search(lines) is None:
+        return False
+    if _MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN.search(lines) is None:
+        return False
+    if _MESSAGE_STYLE_DISPLAY_PATTERN.search(lines) is None:
+        return False
+    return _MESSAGE_TELEMETRY_SINK_PATTERN.search(lines) is None
+
+
 def is_constant_payload_wildcard_postmessage(
     vulnerability: dict[str, Any],
 ) -> bool:
@@ -600,6 +648,10 @@ def parse_results(
         ):
             continue
         if is_telemetry_listener_insufficient_postmessage_origin_validation(
+            vulnerability
+        ):
+            continue
+        if is_close_iframe_handler_insufficient_postmessage_origin_validation(
             vulnerability
         ):
             continue
