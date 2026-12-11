@@ -62,13 +62,37 @@ _MESSAGE_TELEMETRY_PUSH_PATTERN = re.compile(
 _MESSAGE_TELEMETRY_SINK_PATTERN = re.compile(
     r"(?:\.\s*(?:innerHTML|outerHTML|srcdoc|src|href)"
     r"|\[\s*[\"'](?:innerHTML|outerHTML|srcdoc|src|href)[\"']\s*\]"
-    r"|(?:window|document)\s*\.\s*location)"
+    r"|(?:[A-Za-z_$][\w$]*\s*\.\s*)?location(?:\s*\.\s*[A-Za-z_$][\w$]*)?"
+    r"|(?:window|document)\s*\.\s*cookie)"
     r"\s*(?:[+\-/%^]|\*\*?|&&?|\|\|?|<<|>>>?|\?\?)?="
-    r"|insertAdjacentHTML\(|document\s*\.\s*write\(|eval\("
+    r"|\.\s*(?:append|prepend|after|before|wrap|replaceWith)\s*\("
+    r"|\.\s*(?:appendChild|insertBefore|insertAdjacent(?:HTML|Element|Text))\s*\("
+    r"|document\s*\.\s*write\(|eval\("
     r"|location\s*\.\s*assign\(|location\s*\.\s*replace\("
     r"|window\s*\.\s*open\(|setTimeout\("
     r"|\bnew\s*Function\(|\bFunction\(|\.\s*setAttribute\s*\(|\.\s*html\(",
     re.DOTALL,
+)
+# Benign iframe-hide message listener: the handler reacts to one fixed command - a
+# string-literal comparison of the message data, such as
+# `event.data === "CLOSE_IFRAME"` - and only toggles an element's visibility with a
+# `style.display` assignment (hiding an iframe). No message data reaches a DOM,
+# navigation or eval sink, so the missing origin check cannot produce the XSS the
+# rule claims. A handler that also flows message data into a dangerous sink stays
+# reported.
+_MESSAGE_LISTENER_PATTERN = re.compile(
+    r"""addEventListener\s*\(\s*["']message["']\s*,\s*"""
+    r"""(?:\(\s*(?P<wrapped>[A-Za-z_$][\w$]*)\s*\)|(?P<bare>[A-Za-z_$][\w$]*))\s*=>\s*\{""",
+    re.DOTALL,
+)
+_MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN = re.compile(
+    r"""\bif\s*\(\s*(?:"""
+    r"""(?P<left>[A-Za-z_$][\w$]*)\s*\.\s*data\s*(?:===|==|!==|!=)\s*["'][^"'\n]*["']"""
+    r"""|["'][^"'\n]*["']\s*(?:===|==|!==|!=)\s*(?P<right>[A-Za-z_$][\w$]*)\s*\.\s*data"""
+    r""")\s*\)\s*\{"""
+)
+_MESSAGE_STYLE_DISPLAY_PATTERN = re.compile(
+    r"""\.style\s*(?:\.\s*display|\[\s*["']display["']\s*\])\s*=\s*["'][^"'\n]*["']"""
 )
 
 # Upstream semgrep JS browser audit rule `wildcard-postmessage-configuration`
@@ -462,6 +486,49 @@ def is_telemetry_listener_insufficient_postmessage_origin_validation(
     return _MESSAGE_TELEMETRY_SINK_PATTERN.search(lines) is None
 
 
+def is_close_iframe_handler_insufficient_postmessage_origin_validation(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a message listener that only hides an element on a fixed command.
+
+    The flagged handler reacts to a single fixed command - a string-literal
+    comparison of the message data, such as ``event.data === "CLOSE_IFRAME"`` -
+    and only toggles an element's visibility with a ``style.display`` assignment
+    (for example hiding an iframe). No message data reaches a DOM, navigation or
+    eval sink, so the missing origin check is not exploitable. A handler that
+    also flows message data into a dangerous sink is still reported.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _INSUFFICIENT_POSTMESSAGE_ORIGIN_VALIDATION_RULE
+    ):
+        return False
+    lines = vulnerability.get("extra", {}).get("lines")
+    if lines is None:
+        return False
+    lines = str(lines)
+    listener = _MESSAGE_LISTENER_PATTERN.search(lines)
+    if listener is None:
+        return False
+    event_name = listener.group("wrapped") or listener.group("bare")
+    if _MESSAGE_TELEMETRY_SINK_PATTERN.search(lines) is not None:
+        return False
+    for guard in _MESSAGE_CONSTANT_COMMAND_GUARD_PATTERN.finditer(
+        lines, listener.end()
+    ):
+        if (guard.group("left") or guard.group("right")) != event_name:
+            continue
+        branch_end = lines.find("}", guard.end())
+        if branch_end < 0:
+            continue
+        if (
+            _MESSAGE_STYLE_DISPLAY_PATTERN.search(lines, guard.end(), branch_end)
+            is not None
+        ):
+            return True
+    return False
+
+
 def is_constant_payload_wildcard_postmessage(
     vulnerability: dict[str, Any],
 ) -> bool:
@@ -634,6 +701,10 @@ def parse_results(
         ):
             continue
         if is_telemetry_listener_insufficient_postmessage_origin_validation(
+            vulnerability
+        ):
+            continue
+        if is_close_iframe_handler_insufficient_postmessage_origin_validation(
             vulnerability
         ):
             continue
