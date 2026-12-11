@@ -1442,6 +1442,162 @@ def testIsCiWorkflowPathFinding_whenRuleMissing_returnsFalse() -> None:
     assert utils.is_ci_workflow_path_finding(vulnerability) is False
 
 
+# The JDK bundles its Nashorn JavaScript engine as resource files shipped with
+# the runtime, for example `org/openjdk/nashorn/internal/runtime/resources/parser.js`
+# (the engine's own regex-literal parser). The upstream eval-detected rule flags
+# every non-constant eval(...) call, so an eval inside these engine internals is
+# framework code reported as an application code-injection sink. Only that rule is
+# suppressed there; application eval() and other rules stay reportable.
+EVAL_DETECTED_LINES = "return value.startsWith('/') ? eval(value) : value.substring(1);"
+
+
+def _eval_detected_vulnerability(
+    path: str,
+    *,
+    check_id: str = "javascript.browser.security.eval-detected.eval-detected",
+) -> dict[str, Any]:
+    """Build a semgrep eval-detected finding located at the given path."""
+    lines = EVAL_DETECTED_LINES
+    return {
+        "check_id": check_id,
+        "start": {"line": 59, "col": 48},
+        "end": {"line": 59, "col": len(lines.encode("utf-8")) + 48},
+        "extra": {
+            "message": (
+                "Detected the use of eval(). eval() can be dangerous if used "
+                "to evaluate dynamic content."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["browser"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "fix": "",
+        },
+        "path": path,
+    }
+
+
+def testIsNashornEngineResourceEvalDetected_whenNashornParserPath_returnsTrue() -> None:
+    """A Nashorn engine parser resource is the bundled-framework shape."""
+    vulnerability = _eval_detected_vulnerability(
+        "org/openjdk/nashorn/internal/runtime/resources/parser.js"
+    )
+
+    assert utils.is_nashorn_engine_resource_eval_detected(
+        vulnerability, "org/openjdk/nashorn/internal/runtime/resources/parser.js"
+    )
+
+
+def testIsNashornEngineResourceEvalDetected_whenPrefixedNashornPath_returnsTrue() -> (
+    None
+):
+    """A path-prefixed Nashorn engine resource is still suppressed."""
+    vulnerability = _eval_detected_vulnerability(
+        "org/openjdk/nashorn/internal/runtime/resources/parser.js"
+    )
+
+    assert utils.is_nashorn_engine_resource_eval_detected(
+        vulnerability,
+        "/code/com.abnamro.nl.mobile.payments.dev/org/openjdk/nashorn/internal/runtime/resources/parser.js",
+    )
+
+
+def testIsNashornEngineResourceEvalDetected_whenApplicationPath_returnsFalse() -> None:
+    """An application eval outside the engine resources stays reportable."""
+    vulnerability = _eval_detected_vulnerability("assets/www/app.js")
+
+    assert (
+        utils.is_nashorn_engine_resource_eval_detected(
+            vulnerability, "assets/www/app.js"
+        )
+        is False
+    )
+
+
+def testIsNashornEngineResourceEvalDetected_whenOtherRule_returnsFalse() -> None:
+    """Only the eval-detected rule is suppressed inside the engine resources."""
+    vulnerability = _eval_detected_vulnerability(
+        "org/openjdk/nashorn/internal/runtime/resources/parser.js",
+        check_id="javascript.browser.security.some-other-rule",
+    )
+
+    assert (
+        utils.is_nashorn_engine_resource_eval_detected(
+            vulnerability, "org/openjdk/nashorn/internal/runtime/resources/parser.js"
+        )
+        is False
+    )
+
+
+def testParseResults_whenNashornEngineResource_suppressesFinding() -> None:
+    """The Nashorn parser resource eval is suppressed end to end."""
+    json_output = {
+        "path": "org/openjdk/nashorn/internal/runtime/resources/parser.js",
+        "results": [
+            _eval_detected_vulnerability(
+                "org/openjdk/nashorn/internal/runtime/resources/parser.js"
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenApplicationEval_keepsFinding() -> None:
+    """A genuine application eval is still reported."""
+    json_output = {
+        "path": "assets/www/app.js",
+        "results": [_eval_detected_vulnerability("assets/www/app.js")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Eval Detected"
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "javascript.browser.security.incomplete-sanitization.incomplete-sanitization",
+        "javascript.express.security.audit.remote-property-injection",
+        "javascript.browser.security.detect-eval-with-expression.detect-eval-with-expression",
+        "",
+    ],
+)
+def testParseResults_whenNashornResourceOtherRule_keepsFinding(check_id: str) -> None:
+    """Non-eval-detected rules in the engine resources remain reportable."""
+    vulnerability = _eval_detected_vulnerability(
+        "org/openjdk/nashorn/internal/runtime/resources/parser.js",
+        check_id=check_id,
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+
+
+def testParseResults_whenNashornResourceAndMobileContext_suppressesFinding() -> None:
+    """The mobile scan shape (path on the top-level output) is suppressed."""
+    json_output = {
+        "path": "org/openjdk/nashorn/internal/runtime/resources/parser.js",
+        "results": [
+            {**_eval_detected_vulnerability("/tmp/tmpza6g8qu0.js")},
+        ],
+    }
+
+    assert (
+        list(
+            utils.parse_results(
+                json_output, package_name="com.abnamro.nl.mobile.payments.dev"
+            )
+        )
+        == []
+    )
+
+
 def testParseResults_whenSameFindingOnTwoCommits_shouldKeepSameDnaAndCommitInLocation() -> (
     None
 ):

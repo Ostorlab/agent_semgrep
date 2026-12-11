@@ -105,6 +105,18 @@ _CONSOLE_LOG_CALL_PATTERN = re.compile(r"\bconsole\s*\.\s*[A-Za-z_$][\w$]*\s*\("
 _CI_WORKFLOW_PATH_PATTERN = re.compile(r"(?:^|/)\.github/workflows/")
 _CI_EMBEDDED_SOURCE_FP_RULE = "express-sequelize-injection"
 
+# The JDK ships its Nashorn JavaScript engine as bundled resources under
+# `org/openjdk/nashorn/internal/runtime/resources/` (for example parser.js, the
+# engine's own regex-literal parser). The upstream eval-detected rule flags every
+# non-constant eval(...) call, including these engine internals, which are
+# framework code shipped with the runtime, not application logic. Only that rule
+# is suppressed inside the Nashorn engine resource path; application eval() and
+# every other rule stay reportable.
+_EVAL_DETECTED_RULE = "eval-detected"
+_NASHORN_ENGINE_RESOURCE_PATH_PATTERN = re.compile(
+    r"(?:^|/)org/openjdk/nashorn/internal/runtime/resources/"
+)
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -558,6 +570,23 @@ def is_ci_workflow_path_finding(vulnerability: dict[str, Any]) -> bool:
     return _CI_WORKFLOW_PATH_PATTERN.search(path) is not None
 
 
+def is_nashorn_engine_resource_eval_detected(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress an eval-detected finding inside the JDK Nashorn engine resources.
+
+    The upstream rule flags every non-constant eval(...) call, and the JDK's
+    Nashorn engine ships its own JavaScript parser as a bundled resource file
+    under `org/openjdk/nashorn/internal/runtime/resources/`. That is framework
+    code shipped with the runtime, never application-controlled logic, so an
+    eval there is not a code-injection sink. Only the eval-detected rule is
+    suppressed, and only inside the Nashorn engine resource path.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _EVAL_DETECTED_RULE:
+        return False
+    return _NASHORN_ENGINE_RESOURCE_PATH_PATTERN.search(path) is not None
+
+
 def parse_results(
     json_output: dict[str, Any],
     package_name: str | None = None,
@@ -593,6 +622,11 @@ def parse_results(
     )
 
     for vulnerability in vulnerabilities:
+        vulnerability_path = path or vulnerability.get("path")
+        if is_nashorn_engine_resource_eval_detected(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
         if is_scoped_message_handler_insufficient_postmessage_origin_validation(
@@ -622,7 +656,6 @@ def parse_results(
             for value in metadata.get("references", [])
         }
 
-        vulnerability_path = path or vulnerability.get("path")
         technical_detail = construct_technical_detail(vulnerability, path)
         vulnerability_location = None
         if vulnerability_path is not None:
