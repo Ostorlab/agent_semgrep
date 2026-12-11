@@ -65,7 +65,9 @@ _MESSAGE_TELEMETRY_SINK_PATTERN = re.compile(
     r"|(?:[A-Za-z_$][\w$]*\s*\.\s*)?location(?:\s*\.\s*[A-Za-z_$][\w$]*)?"
     r"|(?:window|document)\s*\.\s*cookie)"
     r"\s*(?:[+\-/%^]|\*\*?|&&?|\|\|?|<<|>>>?|\?\?)?="
-    r"|insertAdjacentHTML\(|document\s*\.\s*write\(|eval\("
+    r"|\.\s*(?:append|prepend|after|before|wrap|replaceWith)\s*\("
+    r"|\.\s*(?:appendChild|insertBefore|insertAdjacent(?:HTML|Element|Text))\s*\("
+    r"|document\s*\.\s*write\(|eval\("
     r"|location\s*\.\s*assign\(|location\s*\.\s*replace\("
     r"|window\s*\.\s*open\(|setTimeout\("
     r"|\bnew\s*Function\(|\bFunction\(|\.\s*setAttribute\s*\(|\.\s*html\(",
