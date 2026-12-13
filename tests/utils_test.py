@@ -1931,3 +1931,106 @@ def testParseResults_whenCloseIframeHandlerAlsoContainsSink_keepsFinding(
 
     assert len(result) == 1
     assert result[0].entry.title == "Insufficient Postmessage Origin Validation"
+
+
+_KNOWN_RULE_WITHOUT_FIX = "python.flask.security.audit.debug-enabled.debug-enabled"
+
+
+def _finding_without_fix(check_id: str, *, fix: str | None = None) -> dict[str, Any]:
+    """Build a finding for a rule, optionally carrying an autofix."""
+    extra: dict[str, Any] = {
+        "message": "Detected Flask app with debug=True.",
+        "lines": "app.run(debug=True)",
+        "metadata": {"technology": ["flask"], "impact": "MEDIUM", "references": []},
+    }
+    if fix is not None:
+        extra["fix"] = fix
+    return {
+        "check_id": check_id,
+        "path": "/code/app.py",
+        "start": {"line": 3, "col": 1},
+        "extra": extra,
+    }
+
+
+def testGetRecommendation_whenRuleHasFix_returnsFix() -> None:
+    recommendation = utils.get_recommendation(_KNOWN_RULE_WITHOUT_FIX, "use_this()")
+
+    assert recommendation == "use_this()"
+
+
+@pytest.mark.parametrize("fix", ["", "   ", "\n"])
+def testGetRecommendation_whenFixBlankAndRuleKnown_returnsAuthoredRecommendation(
+    fix: str,
+) -> None:
+    recommendation = utils.get_recommendation(_KNOWN_RULE_WITHOUT_FIX, fix)
+
+    assert len(recommendation) > 0
+    assert recommendation == utils.load_rule_recommendations()[_KNOWN_RULE_WITHOUT_FIX]
+
+
+def testGetRecommendation_whenFixBlankAndRuleUnknown_returnsEmptyString() -> None:
+    recommendation = utils.get_recommendation("custom.rules.not-in-the-table", "")
+
+    assert recommendation == ""
+
+
+def testGetRecommendation_whenCheckIdIsNone_returnsEmptyString() -> None:
+    assert utils.get_recommendation(None, "") == ""
+
+
+def testGetRecommendation_whenFixIsNone_returnsAuthoredRecommendation() -> None:
+    recommendation = utils.get_recommendation(_KNOWN_RULE_WITHOUT_FIX, None)
+
+    assert recommendation == utils.load_rule_recommendations()[_KNOWN_RULE_WITHOUT_FIX]
+
+
+def testParseResults_whenRuleHasNoFixAndIsKnown_usesAuthoredRecommendation() -> None:
+    result = list(
+        utils.parse_results(
+            {"results": [_finding_without_fix(_KNOWN_RULE_WITHOUT_FIX)]},
+        )
+    )
+
+    assert len(result) == 1
+    assert (
+        result[0].entry.recommendation
+        == utils.load_rule_recommendations()[_KNOWN_RULE_WITHOUT_FIX]
+    )
+
+
+def testParseResults_whenRuleHasFix_keepsFixAsRecommendation() -> None:
+    result = list(
+        utils.parse_results(
+            {
+                "results": [
+                    _finding_without_fix(_KNOWN_RULE_WITHOUT_FIX, fix="debug=False")
+                ]
+            },
+        )
+    )
+
+    assert len(result) == 1
+    assert result[0].entry.recommendation == "debug=False"
+
+
+def testParseResults_whenRuleIsUnknown_leavesRecommendationEmpty() -> None:
+    result = list(
+        utils.parse_results(
+            {"results": [_finding_without_fix("custom.rules.not-in-the-table")]},
+        )
+    )
+
+    assert len(result) == 1
+    assert result[0].entry.recommendation == ""
+
+
+def testLoadRuleRecommendations_tableIsWellFormed() -> None:
+    table = utils.load_rule_recommendations()
+
+    assert len(table) >= 1800
+    for check_id, recommendation in table.items():
+        assert len(check_id.split(".")) >= 3, check_id
+        assert isinstance(recommendation, str), check_id
+        assert recommendation == recommendation.strip(), check_id
+        assert len(recommendation) > 0, check_id

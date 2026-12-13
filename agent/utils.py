@@ -1,10 +1,12 @@
 """Utilities for Semgrep Agent"""
 
 import dataclasses
+import functools
 import json
 import logging
 import mimetypes
 import os
+import pathlib
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -654,6 +656,38 @@ def is_nashorn_engine_resource_eval_detected(
     return _NASHORN_ENGINE_RESOURCE_PATH_PATTERN.search(path) is not None
 
 
+_RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
+
+
+@functools.cache
+def load_rule_recommendations() -> dict[str, str]:
+    """Load the table of remediation advice, keyed by the full rule check id."""
+    with _RULE_RECOMMENDATIONS_PATH.open(encoding="utf-8") as table_file:
+        table: dict[str, str] = json.load(table_file)
+    return table
+
+
+def get_recommendation(check_id: str | None, fix: str | None) -> str:
+    """Pick the remediation advice for a finding.
+
+    Most rules ship no autofix, which used to leave the recommendation empty. The
+    autofix is kept when the rule has one, otherwise the advice written for the rule
+    is used. Rules missing from the table keep an empty recommendation.
+
+    Args:
+        check_id: Full check id of the rule that raised the finding.
+        fix: Autofix suggested by the rule, empty or None when the rule has none.
+
+    Returns:
+        The recommendation, or an empty string when none is available.
+    """
+    if fix is not None and len(fix.strip()) > 0:
+        return fix
+    if check_id is None:
+        return ""
+    return load_rule_recommendations().get(check_id, "")
+
+
 def parse_results(
     json_output: dict[str, Any],
     package_name: str | None = None,
@@ -721,7 +755,9 @@ def parse_results(
         title = construct_vulnerability_title(vulnerability.get("check_id"))
         metadata = extra.get("metadata", {})
         impact = metadata.get("impact", "UNKNOWN")
-        fix = extra.get("fix", "")
+        recommendation = get_recommendation(
+            vulnerability.get("check_id"), extra.get("fix", "")
+        )
         references = {
             parse.urlparse(value).netloc or value: value
             for value in metadata.get("references", [])
@@ -750,7 +786,7 @@ def parse_results(
                 short_description=description,
                 description=description,
                 references=references,
-                recommendation=fix,
+                recommendation=recommendation,
                 security_issue=True,
                 privacy_issue=False,
                 has_public_exploit=False,
