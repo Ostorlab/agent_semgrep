@@ -29,6 +29,17 @@ LINE_SIZE_MAX = 5000
 DOWNLOAD_REQUEST_TIMEOUT = 60
 NUMBER_RETRIES = 3
 
+_GENERIC_RECOMMENDATION = (
+    "Review the flagged code and apply the secure coding practices that address "
+    "this class of issue."
+)
+# Rule metadata appended to the recommendation, as (heading, metadata key) pairs.
+_RECOMMENDATION_METADATA_SECTIONS = (
+    ("Weaknesses (CWE):", "cwe"),
+    ("OWASP:", "owasp"),
+    ("References:", "references"),
+)
+
 # Upstream semgrep registry rules are downloaded fresh at scan time (--config auto),
 # so rule-level false positives are filtered agent-side here.
 _INSUFFICIENT_POSTMESSAGE_ORIGIN_VALIDATION_RULE = (
@@ -654,6 +665,49 @@ def is_nashorn_engine_resource_eval_detected(
     return _NASHORN_ENGINE_RESOURCE_PATH_PATTERN.search(path) is not None
 
 
+def _as_string_list(value: Any) -> list[str]:
+    """Normalizes a rule metadata value that is either a string or a list of strings."""
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list):
+        values = [item for item in value if isinstance(item, str)]
+    else:
+        values = []
+    return [item.strip() for item in values if item.strip() != ""]
+
+
+def _build_recommendation(fix: str, description: str, metadata: dict[str, Any]) -> str:
+    """Builds the recommendation of a Semgrep finding.
+
+    Most Semgrep rules do not define an autofix, so `fix` is empty for most findings and the
+    remediation section of the report would be blank. In that case, fall back to the guidance
+    written in the rule itself (its message) followed by the weakness classification and the
+    references of the rule metadata.
+    The text only depends on the rule, so all findings of one rule share the same
+    knowledge base entry.
+
+    Args:
+        fix: Autofix replacement of the rule, empty when the rule does not define one.
+        description: Message of the rule.
+        metadata: Metadata of the rule.
+
+    Returns:
+        The autofix when the rule defines one, otherwise the guidance of the rule. Never empty.
+    """
+    if fix.strip() != "":
+        return fix
+
+    guidance = description.strip()
+    if guidance == "":
+        guidance = _GENERIC_RECOMMENDATION
+    sections = [guidance]
+    for heading, key in _RECOMMENDATION_METADATA_SECTIONS:
+        items = _as_string_list(metadata.get(key))
+        if len(items) > 0:
+            sections.append(heading + "\n" + "\n".join(f"- {item}" for item in items))
+    return "\n\n".join(sections)
+
+
 def parse_results(
     json_output: dict[str, Any],
     package_name: str | None = None,
@@ -721,7 +775,9 @@ def parse_results(
         title = construct_vulnerability_title(vulnerability.get("check_id"))
         metadata = extra.get("metadata", {})
         impact = metadata.get("impact", "UNKNOWN")
-        fix = extra.get("fix", "")
+        recommendation = _build_recommendation(
+            fix=extra.get("fix", ""), description=description, metadata=metadata
+        )
         references = {
             parse.urlparse(value).netloc or value: value
             for value in metadata.get("references", [])
@@ -750,7 +806,7 @@ def parse_results(
                 short_description=description,
                 description=description,
                 references=references,
-                recommendation=fix,
+                recommendation=recommendation,
                 security_issue=True,
                 privacy_issue=False,
                 has_public_exploit=False,

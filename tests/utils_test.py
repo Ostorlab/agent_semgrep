@@ -86,6 +86,162 @@ def testParseResults_whenNoVulnerabilitiesAreFound_returnsVulnerability(
     assert next(utils.parse_results(semgrep_json_output), None) is None
 
 
+_DETECT_CHILD_PROCESS_MESSAGE = (
+    "Detected calls to child_process from a function argument `exec`. This could lead "
+    "to a command injection if the input is user controllable. Try to avoid calls to "
+    "child_process, and if it is needed ensure user input is correctly sanitized or "
+    "sandboxed."
+)
+_DETECT_CHILD_PROCESS_METADATA: dict[str, Any] = {
+    "impact": "HIGH",
+    "cwe": [
+        (
+            "CWE-78: Improper Neutralization of Special Elements used in an OS Command "
+            "('OS Command Injection')"
+        )
+    ],
+    "owasp": ["A03:2021 - Injection", "A05:2025 - Injection"],
+    "references": [
+        "https://cheatsheetseries.owasp.org/cheatsheets/Nodejs_Security_Cheat_Sheet.html"
+    ],
+}
+
+
+def _rule_output(
+    message: str = _DETECT_CHILD_PROCESS_MESSAGE,
+    metadata: dict[str, Any] | None = None,
+    fix: str | None = None,
+    path: str = "/code/app.js",
+    line: int = 10,
+) -> dict[str, Any]:
+    """Semgrep output holding one finding of a rule, with optional autofix."""
+    extra: dict[str, Any] = {
+        "message": message,
+        "metadata": (_DETECT_CHILD_PROCESS_METADATA if metadata is None else metadata),
+        "lines": f"exec(command{line})",
+        "severity": "WARNING",
+    }
+    if fix is not None:
+        extra["fix"] = fix
+    return {
+        "results": [
+            {
+                "check_id": "javascript.lang.security.detect-child-process.detect-child-process",
+                "path": path,
+                "start": {"line": line, "col": 1, "offset": 0},
+                "end": {"line": line, "col": 20, "offset": 19},
+                "extra": extra,
+            }
+        ],
+        "path": path,
+    }
+
+
+def testParseResults_whenRuleHasNoFix_buildsRecommendationFromRuleGuidance() -> None:
+    """Unittest for the results parser:
+    case when the rule defines no autofix, the recommendation holds the rule guidance
+    followed by its weakness classification and references instead of being empty
+    """
+    vulnerabilities = list(utils.parse_results(_rule_output()))
+
+    assert len(vulnerabilities) == 1
+    assert vulnerabilities[0].entry.recommendation == (
+        f"{_DETECT_CHILD_PROCESS_MESSAGE}\n\n"
+        "Weaknesses (CWE):\n"
+        "- CWE-78: Improper Neutralization of Special Elements used in an OS Command "
+        "('OS Command Injection')\n\n"
+        "OWASP:\n"
+        "- A03:2021 - Injection\n"
+        "- A05:2025 - Injection\n\n"
+        "References:\n"
+        "- https://cheatsheetseries.owasp.org/cheatsheets/Nodejs_Security_Cheat_Sheet.html"
+    )
+
+
+def testParseResults_whenRuleHasAFix_keepsTheFixAsRecommendation() -> None:
+    """Unittest for the results parser:
+    case when the rule defines an autofix, the recommendation stays the autofix
+    """
+    vulnerabilities = list(utils.parse_results(_rule_output(fix="AES/GCM/NoPadding")))
+
+    assert vulnerabilities[0].entry.recommendation == "AES/GCM/NoPadding"
+
+
+@pytest.mark.parametrize("blank_fix", ["", "   ", "\n"])
+def testParseResults_whenFixIsBlank_buildsRecommendationFromRuleGuidance(
+    blank_fix: str,
+) -> None:
+    """Unittest for the results parser:
+    case when the autofix is empty or whitespace, it is treated as missing
+    """
+    vulnerabilities = list(utils.parse_results(_rule_output(fix=blank_fix)))
+
+    recommendation = vulnerabilities[0].entry.recommendation
+    assert recommendation.startswith(_DETECT_CHILD_PROCESS_MESSAGE)
+    assert "CWE-78" in recommendation
+
+
+def testParseResults_whenMetadataValuesAreStrings_listsThem() -> None:
+    """Unittest for the results parser:
+    case when some rules give cwe, owasp and references as a single string
+    """
+    metadata = {
+        "impact": "HIGH",
+        "cwe": "CWE-79: Cross-site Scripting (XSS)",
+        "owasp": "A03:2021 - Injection",
+        "references": "https://owasp.org/www-community/attacks/xss/",
+    }
+
+    vulnerabilities = list(utils.parse_results(_rule_output(metadata=metadata)))
+
+    assert vulnerabilities[0].entry.recommendation == (
+        f"{_DETECT_CHILD_PROCESS_MESSAGE}\n\n"
+        "Weaknesses (CWE):\n- CWE-79: Cross-site Scripting (XSS)\n\n"
+        "OWASP:\n- A03:2021 - Injection\n\n"
+        "References:\n- https://owasp.org/www-community/attacks/xss/"
+    )
+
+
+def testParseResults_whenRuleHasNoClassificationMetadata_returnsGuidanceOnly() -> None:
+    """Unittest for the results parser:
+    case when the rule metadata has no cwe, owasp or references
+    """
+    vulnerabilities = list(
+        utils.parse_results(_rule_output(metadata={"impact": "HIGH"}))
+    )
+
+    assert vulnerabilities[0].entry.recommendation == _DETECT_CHILD_PROCESS_MESSAGE
+
+
+def testParseResults_whenRuleHasNoMessageNorClassification_returnsGenericRecommendation() -> (
+    None
+):
+    """Unittest for the results parser:
+    case when nothing can be derived from the rule, the recommendation is still not empty
+    """
+    vulnerabilities = list(
+        utils.parse_results(_rule_output(message="", metadata={"impact": "HIGH"}))
+    )
+
+    assert vulnerabilities[0].entry.recommendation == (
+        "Review the flagged code and apply the secure coding practices that address "
+        "this class of issue."
+    )
+
+
+def testParseResults_whenSameRuleMatchesAtDifferentLocations_returnsSameRecommendation() -> (
+    None
+):
+    """Unittest for the results parser:
+    case when a rule matches in several files, the recommendation must not depend on the
+    location, otherwise each finding would create its own knowledge base entry
+    """
+    first = list(utils.parse_results(_rule_output(path="/code/a.js", line=3)))
+    second = list(utils.parse_results(_rule_output(path="/code/b/c.js", line=120)))
+
+    assert first[0].entry.recommendation == second[0].entry.recommendation
+
+
 def testGetFileType_withPathProvided_returnsFileType(
     scan_message_file: m.Message,
 ) -> None:
