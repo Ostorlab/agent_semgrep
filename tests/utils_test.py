@@ -1608,6 +1608,185 @@ def testParseResults_whenNashornResourceAndMobileContext_suppressesFinding() -> 
     )
 
 
+# Google's Firebase Instance ID (firebase-iid) SDK bundled inside apps ships its
+# own RSA key-pair setup under `com/google/firebase/iid/`: the obfuscated class
+# calls KeyPairGenerator.getInstance("RSA") and then initialize(2048) for the
+# device-token registration key. The upstream weak-rsa rule flags every RSA
+# initialize() below 3072 bits, so the SDK's bundled key creation is reported as
+# if the application had chosen a weak key size. Only that rule is suppressed
+# inside the Firebase IID SDK package path; application RSA key generation and
+# every other rule stay reportable.
+WEAK_RSA_LINES = (
+    'KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");\n'
+    "            keyPairGenerator.initialize(2048);"
+)
+
+
+# pylint: disable=line-too-long
+WEAK_RSA_CHECK_ID = "java.lang.security.audit.crypto.weak-rsa.use-of-weak-rsa-key"
+# pylint: enable=line-too-long
+
+
+def _weak_rsa_vulnerability(
+    path: str,
+    *,
+    check_id: str = WEAK_RSA_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a semgrep weak-rsa finding located at the given path."""
+    lines = WEAK_RSA_LINES
+    initialize_line = "            keyPairGenerator.initialize(2048);"
+    start_col = 13
+    return {
+        "check_id": check_id,
+        "start": {"line": 13, "col": start_col},
+        "end": {
+            "line": 13,
+            "col": start_col + len(initialize_line.encode("utf-8")),
+        },
+        "extra": {
+            "message": (
+                "RSA keys should be at least 3072 bits; 2048-bit keys are only "
+                "acceptable for legacy support. Plan a migration to post-quantum "
+                "algorithms such as ML-KEM (key establishment) or ML-DSA "
+                "(signatures)."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["java"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "fix": "",
+        },
+        "path": path,
+    }
+
+
+def testIsFirebaseIidWeakRsa_whenFirebaseIidPath_returnsTrue() -> None:
+    """A finding in the Firebase IID SDK package is the bundled-SDK shape."""
+    vulnerability = _weak_rsa_vulnerability("com/google/firebase/iid/C2443a.java")
+
+    assert (
+        utils.is_firebase_iid_weak_rsa(
+            vulnerability, "com/google/firebase/iid/C2443a.java"
+        )
+        is True
+    )
+
+
+def testIsFirebaseIidWeakRsa_whenPrefixedFirebaseIidPath_returnsTrue() -> None:
+    """A checkout-prefixed Firebase IID path is still suppressed."""
+    vulnerability = _weak_rsa_vulnerability("com/google/firebase/iid/C2443a.java")
+
+    assert (
+        utils.is_firebase_iid_weak_rsa(
+            vulnerability,
+            "/code/iRecorder-Video-Recorder_1.0.3_APKPure-sources/com/google/firebase/iid/C2443a.java",
+        )
+        is True
+    )
+
+
+def testIsFirebaseIidWeakRsa_whenApplicationPath_returnsFalse() -> None:
+    """An application RSA key file outside the SDK stays reportable."""
+    vulnerability = _weak_rsa_vulnerability("src/com/example/KeyStore.java")
+
+    assert (
+        utils.is_firebase_iid_weak_rsa(vulnerability, "src/com/example/KeyStore.java")
+        is False
+    )
+
+
+def testIsFirebaseIidWeakRsa_whenOtherRuleAtSdkPath_returnsFalse() -> None:
+    """Only the weak-rsa rule is suppressed inside the SDK path."""
+    vulnerability = _weak_rsa_vulnerability(
+        "com/google/firebase/iid/C2443a.java",
+        check_id=("java.lang.security.audit.crypto.rsa-no-padding.rsa-no-padding"),
+    )
+
+    assert (
+        utils.is_firebase_iid_weak_rsa(
+            vulnerability, "com/google/firebase/iid/C2443a.java"
+        )
+        is False
+    )
+
+
+def testIsFirebaseIidWeakRsa_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _weak_rsa_vulnerability("com/google/firebase/iid/C2443a.java")
+
+    assert utils.is_firebase_iid_weak_rsa(vulnerability, "") is False
+
+
+def testIsFirebaseIidWeakRsa_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    vulnerability = _weak_rsa_vulnerability("com/google/firebase/iid/C2443a.java")
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_firebase_iid_weak_rsa(
+            vulnerability, "com/google/firebase/iid/C2443a.java"
+        )
+        is False
+    )
+
+
+def testParseResults_whenFirebaseIidWeakRsa_suppressesFinding() -> None:
+    """The Firebase IID SDK weak-rsa fixture is suppressed end to end."""
+    json_output = {
+        "results": [_weak_rsa_vulnerability("com/google/firebase/iid/C2443a.java")],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenRepositoryArchiveFirebaseIid_suppressesFinding() -> None:
+    """The repository-archive scan shape is suppressed end to end."""
+    json_output = {
+        "results": [
+            _weak_rsa_vulnerability(
+                "iRecorder-Video-Recorder_1.0.3_APKPure-sources/com/google/firebase/iid/C2443a.java"
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenApplicationWeakRsa_keepsFinding() -> None:
+    """An application RSA key file still yields the weak-rsa finding."""
+    json_output = {
+        "results": [_weak_rsa_vulnerability("src/com/example/KeyStore.java")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Use Of Weak Rsa Key"
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "java.lang.security.audit.crypto.rsa-no-padding.rsa-no-padding",
+        "java.lang.security.audit.crypto.blowfish-insufficient-key-size.blowfish-insufficient-key-size",
+        "java.lang.security.httpservlet-path-traversal.httpservlet-path-traversal",
+        "unknown-weak-rsa-rule",
+        "",
+    ],
+)
+def testParseResults_whenFirebaseIidSdkOtherRule_keepsFinding(check_id: str) -> None:
+    """Rules other than weak-rsa in the SDK path must remain reportable."""
+    vulnerability = _weak_rsa_vulnerability(
+        "com/google/firebase/iid/C2443a.java", check_id=check_id
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+
+
 def testParseResults_whenSameFindingOnTwoCommits_shouldKeepSameDnaAndCommitInLocation() -> (
     None
 ):

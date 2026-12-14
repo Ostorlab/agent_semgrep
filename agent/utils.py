@@ -143,6 +143,17 @@ _NASHORN_ENGINE_RESOURCE_PATH_PATTERN = re.compile(
     r"(?:^|/)org/openjdk/nashorn/internal/runtime/resources/"
 )
 
+# Google's Firebase Instance ID (firebase-iid) SDK ships its own RSA key-pair
+# setup under `com/google/firebase/iid/`: the obfuscated class apps bundle
+# calls KeyPairGenerator.getInstance("RSA") and then initialize(2048) to build
+# the token-registration key. The upstream weak-rsa rule flags every RSA
+# initialize() below 3072 bits, so this bundled SDK's key creation is reported
+# as if the application had chosen a weak key size. Only that rule is
+# suppressed inside the Firebase IID SDK package path; application RSA key
+# generation and every other rule stay reportable.
+_WEAK_RSA_RULE = "use-of-weak-rsa-key"
+_FIREBASE_IID_SDK_PATH_PATTERN = re.compile(r"(?:^|/)com/google/firebase/iid/")
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -656,6 +667,23 @@ def is_nashorn_engine_resource_eval_detected(
     return _NASHORN_ENGINE_RESOURCE_PATH_PATTERN.search(path) is not None
 
 
+def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
+    """Suppress a weak-rsa finding inside the bundled Firebase IID SDK.
+
+    The upstream rule flags any RSA KeyPairGenerator initialized below 3072
+    bits, and the firebase-iid SDK bundled inside apps creates its own
+    2048-bit pair for device-token registration under
+    `com/google/firebase/iid/`. That is vendor SDK code, not application
+    logic, so the finding misattributes a bundled library to the app. Only
+    the weak-rsa rule is suppressed, and only inside the Firebase IID
+    package path; application RSA key generation and every other rule stay
+    reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _WEAK_RSA_RULE:
+        return False
+    return _FIREBASE_IID_SDK_PATH_PATTERN.search(path) is not None
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -727,6 +755,8 @@ def parse_results(
         if is_nashorn_engine_resource_eval_detected(
             vulnerability, vulnerability_path or ""
         ):
+            continue
+        if is_firebase_iid_weak_rsa(vulnerability, vulnerability_path or ""):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
