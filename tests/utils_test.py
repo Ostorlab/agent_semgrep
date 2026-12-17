@@ -2213,3 +2213,131 @@ def testLoadRuleRecommendations_tableIsWellFormed() -> None:
         assert isinstance(recommendation, str), check_id
         assert recommendation == recommendation.strip(), check_id
         assert len(recommendation) > 0, check_id
+
+
+_INCOMPLETE_SANITIZATION_CHECK_ID = (
+    "javascript.lang.security.audit.incomplete-sanitization.incomplete-sanitization"
+)
+PERCENT_FORMATTING_FP_LINES = (
+    'typeof w == "string" && w.indexOf("%") >= 0 ? '
+    'w = parseFloat(w.replace("%", "")) / 100 * g : '
+    'typeof w == "string" && (w = parseFloat(w)), '
+    "e.virtualSize = -w - h - v, d.forEach(E => {"
+)
+
+
+def _incomplete_sanitization_vulnerability(
+    replace_char: str | None = '"%"',
+    *,
+    lines: str = PERCENT_FORMATTING_FP_LINES,
+    check_id: str = _INCOMPLETE_SANITIZATION_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an incomplete-sanitization finding with the `$CHAR` metavariable."""
+    metavars: dict[str, dict[str, str]] = {}
+    if replace_char is not None:
+        metavars["$CHAR"] = {"abstract_content": replace_char}
+    return {
+        "check_id": check_id,
+        "path": "assets/public/assets/Dossier---cvZWRF.js",
+        "extra": {
+            "lines": lines,
+            "message": "`$STR.replace` method will only replace the first occurrence "
+            'when used with a string argument ("%").',
+            "metavars": metavars,
+            "metadata": {"technology": ["javascript"], "impact": "LOW"},
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsPercentFormattingIncompleteSanitization_whenPercentBeforeParseFloat_returnsTrue() -> (
+    None
+):
+    """Stripping a percent sign before parseFloat is numeric formatting, not escaping."""
+    vulnerability = _incomplete_sanitization_vulnerability()
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is True
+
+
+def testIsPercentFormattingIncompleteSanitization_whenMetavarMissing_returnsTrue() -> (
+    None
+):
+    """The exact percent-strip idiom is recovered from the lines when $CHAR is absent."""
+    vulnerability = _incomplete_sanitization_vulnerability(replace_char=None)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is True
+
+
+def testIsPercentFormattingIncompleteSanitization_whenEscapingReplacement_returnsFalse() -> (
+    None
+):
+    """Replacing `%` with an escaped value is escaping and stays reportable."""
+    lines = 'w = parseFloat(w.replace("%", "&#37;")) / 100'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenNonPercentMetavar_returnsFalse() -> (
+    None
+):
+    """A different metacharacter stays reportable even if the lines also strip `%`."""
+    lines = 'parseFloat(w.replace("%", "")); x.replace("<", "")'
+    vulnerability = _incomplete_sanitization_vulnerability('"<"', lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenNoNumericContext_returnsFalse() -> (
+    None
+):
+    """A percent-strip outside numeric parsing is not suppressed."""
+    lines = 'output = value.replace("%", "")'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenOtherRule_returnsFalse() -> None:
+    """Only the incomplete-sanitization rule is suppressed."""
+    vulnerability = _incomplete_sanitization_vulnerability(
+        check_id="javascript.lang.security.audit.some-other-rule"
+    )
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenNoExtra_returnsFalse() -> None:
+    """A finding without extra lines is never suppressed."""
+    vulnerability = {"check_id": _INCOMPLETE_SANITIZATION_CHECK_ID}
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testParseResults_whenPercentFormattingIncompleteSanitization_suppressesFinding() -> (
+    None
+):
+    """The exact percent-formatting false positive is not reported."""
+    json_output = {
+        "path": "assets/public/assets/Dossier---cvZWRF.js",
+        "results": [_incomplete_sanitization_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
+    """An escaping percent replacement still yields the Incomplete Sanitization finding."""
+    json_output = {
+        "path": "app.js",
+        "results": [
+            _incomplete_sanitization_vulnerability(
+                lines='w = parseFloat(w.replace("%", "&#37;")) / 100'
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Incomplete Sanitization"

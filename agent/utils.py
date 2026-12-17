@@ -154,6 +154,24 @@ _NASHORN_ENGINE_RESOURCE_PATH_PATTERN = re.compile(
 _WEAK_RSA_RULE = "use-of-weak-rsa-key"
 _FIREBASE_IID_SDK_PATH_PATTERN = re.compile(r"(?:^|/)com/google/firebase/iid/")
 
+# The upstream incomplete-sanitization rule flags every one-shot
+# `.replace($CHAR, ...)` for a single metacharacter, warning that a non-global
+# replace could bypass output escaping. It cannot distinguish output escaping
+# from numeric formatting such as stripping a percent sign before parseFloat or
+# dividing by 100. Only the incomplete-sanitization rule, only a `%` replacement
+# with an empty replacement string (from the `$CHAR` metavariable, or the exact
+# replacement idiom when the metavariable is absent), and only inside a numeric
+# parse context are suppressed; escaping replacements and other metacharacters
+# stay reportable.
+_INCOMPLETE_SANITIZATION_RULE = "incomplete-sanitization"
+_PERCENT_STRIP_REPLACE_PATTERN = re.compile(
+    r"""\.replace\s*\(\s*["']%["']\s*,\s*(?:"\s*"|'\s*')\s*\)"""
+)
+_PERCENT_NUMERIC_CONTEXT_PATTERN = re.compile(
+    r"""(?:\bparseFloat\s*\(|\bparseInt\s*\(|\bNumber\s*\(|"""
+    r"""\.endsWith\s*\(\s*["']%["']\s*\)|/\s*100(?!\d))"""
+)
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -684,6 +702,41 @@ def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
     return _FIREBASE_IID_SDK_PATH_PATTERN.search(path) is not None
 
 
+def is_percent_formatting_incomplete_sanitization(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a `%` replace used only to parse a numeric percentage.
+
+    The upstream rule flags every one-shot `.replace($CHAR, ...)` and cannot
+    tell output escaping from value parsing. Stripping a percent sign before
+    parseFloat/parseInt/Number or dividing by 100 is numeric formatting, not
+    sanitization. Only the incomplete-sanitization rule, only a `%` replacement
+    with an empty replacement string, and only in a numeric parse context are
+    suppressed. Escaping replacements, other metacharacters and other rules stay
+    reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _INCOMPLETE_SANITIZATION_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra", {})
+    lines = extra.get("lines")
+    if not isinstance(lines, str):
+        return False
+    metavars = extra.get("metavars", {})
+    replaced_char = ""
+    if isinstance(metavars, dict):
+        char_metavar = metavars.get("$CHAR")
+        if isinstance(char_metavar, dict):
+            replaced_char = str(char_metavar.get("abstract_content", ""))
+    if replaced_char != "" and "%" not in replaced_char:
+        return False
+    if _PERCENT_STRIP_REPLACE_PATTERN.search(lines) is None:
+        return False
+    return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -757,6 +810,8 @@ def parse_results(
         ):
             continue
         if is_firebase_iid_weak_rsa(vulnerability, vulnerability_path or ""):
+            continue
+        if is_percent_formatting_incomplete_sanitization(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
