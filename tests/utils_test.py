@@ -607,6 +607,189 @@ def testParseResults_whenCredentialNameIsPluralOrCompound_keepsFinding(
     )
 
 
+DELETE_CREDENTIAL_ID_FP_LINES = (
+    "logger.exception(\n"
+    '            "delete_test_credential failed for test_credential_id=%s",\n'
+    "            test_credential_id,\n"
+    "        )"
+)
+DELETE_CREDENTIAL_ID_FP_FORMAT_STRING = (
+    '"delete_test_credential failed for test_credential_id=%s"'
+)
+DELETED_CREDENTIAL_ID_FP_LINES = (
+    "logger.info(\n"
+    "            \"Deleted test credential with ID '%s' for organisation %s\",\n"
+    "            credential.id,\n"
+    "            organisation.id,\n"
+    "        )"
+)
+DELETED_CREDENTIAL_ID_FP_FORMAT_STRING = (
+    "\"Deleted test credential with ID '%s' for organisation %s\""
+)
+ACCESS_TOKEN_REFUSED_FP_LINES = 'logger.warning("Access token refused: %s", e)'
+ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING = '"Access token refused: %s"'
+
+
+@pytest.mark.parametrize(
+    ("lines", "format_string"),
+    [
+        (DELETE_CREDENTIAL_ID_FP_LINES, DELETE_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
+        (
+            (
+                'logger.exception("delete_test_credential failed for test_credential_id=%s", '
+                "credential.test_credential_id)"
+            ),
+            '"delete_test_credential failed for test_credential_id=%s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", credential.account_id)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", id)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", pk)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", credential.ids)',
+            '"Deleted test credential with ID %s"',
+        ),
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenLoggedValuesAreNotSecrets_returnsTrue(
+    lines: str,
+    format_string: str,
+) -> None:
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string=format_string
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'logger.info("id=%s", test_credential_id, extra=token)',
+        'logger.info("id=%s", *values)',
+        'logger.info("id=%s")',
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenCallHasUnsupportedArguments_returnsFalse(
+    lines: str,
+) -> None:
+    """Keyword, starred and missing arguments stay conservative and reportable."""
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string='"id=%s"'
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+def testIsNonSecretLoggerCredentialDisclosure_whenIdentifierLinesLackMetavar_returnsTrue() -> (
+    None
+):
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        DELETE_CREDENTIAL_ID_FP_LINES
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    ("lines", "format_string"),
+    [
+        (
+            'logger.info("token: %s", token)',
+            '"token: %s"',
+        ),
+        (
+            "logger.info(\"Deleted test credential with ID '%s'\", credential)",
+            "\"Deleted test credential with ID '%s'\"",
+        ),
+        (
+            'logger.info("test_credential_id=%s", credential)',
+            '"test_credential_id=%s"',
+        ),
+        (
+            "logger.info(\"Deleted test credential with ID '%s' for %s\", credential.id, token)",
+            "\"Deleted test credential with ID '%s' for %s\"",
+        ),
+        (
+            'logger.warning("Access token refused: %s", token)',
+            '"Access token refused: %s"',
+        ),
+        (
+            'logger.warning("Access token refused: %s", value)',
+            '"Access token refused: %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID \'%s\'", "literal")',
+            "\"Deleted test credential with ID '%s'\"",
+        ),
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenSecretMayBeLogged_returnsFalse(
+    lines: str,
+    format_string: str,
+) -> None:
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string=format_string
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+def testIsNonSecretLoggerCredentialDisclosure_whenOtherRule_returnsFalse() -> None:
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        DELETE_CREDENTIAL_ID_FP_LINES,
+        format_string=DELETE_CREDENTIAL_ID_FP_FORMAT_STRING,
+        check_id="python.lang.security.audit.some-other-rule",
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+def testIsNonSecretLoggerCredentialDisclosure_whenLinesCannotBeParsed_returnsFalse() -> (
+    None
+):
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        "not a valid python statement (",
+        format_string=DELETE_CREDENTIAL_ID_FP_FORMAT_STRING,
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    ("lines", "format_string"),
+    [
+        (DELETE_CREDENTIAL_ID_FP_LINES, DELETE_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
+    ],
+)
+def testParseResults_whenLoggerCredentialFindingLogsNonSecretValues_suppressesFinding(
+    lines: str,
+    format_string: str,
+) -> None:
+    json_output = {
+        "results": [
+            _logger_credential_disclosure_vulnerability(
+                lines, format_string=format_string
+            )
+        ],
+        "path": "logger.py",
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
 _POSTMESSAGE_ORIGIN_VALIDATION_CHECK_ID = (
     "javascript.browser.security.insufficient-postmessage-origin-validation."
     "insufficient-postmessage-origin-validation"

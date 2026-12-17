@@ -1,5 +1,6 @@
 """Utilities for Semgrep Agent"""
 
+import ast
 import dataclasses
 import functools
 import json
@@ -8,6 +9,7 @@ import mimetypes
 import os
 import pathlib
 import re
+import textwrap
 from collections.abc import Iterator
 from typing import Any
 from urllib import parse
@@ -115,6 +117,17 @@ _LOGGER_CREDENTIAL_DISCLOSURE_RULE = "python-logger-credential-disclosure"
 _LOGGER_CREDENTIAL_KEYWORDS = ("api.key", "secret", "credential", "token", "password")
 _LOGGER_CREDENTIAL_FORMAT_STRING_PATTERN = re.compile(
     r"""(['"])([^'"]*%[sd][^'"]*)\1"""
+)
+_LOGGER_CREDENTIAL_ID_FORMAT_PATTERN = re.compile(
+    r"(?i)(?:\b\w*_id\b|\bwith\s+id\b|\bid\s*[=:])"
+)
+_LOGGER_CREDENTIAL_EVENT_FORMAT_PATTERN = re.compile(
+    r"(?i)\b(?:api[\s_.-]*key|secret|credential|token|password)s?\s+"
+    r"(?:was\s+)?(?:refused|rejected|denied|invalid|expired|missing|not\s+found|"
+    r"failed|revoked|required)\b"
+)
+_LOGGER_EXCEPTION_VARIABLE_NAMES = frozenset(
+    {"e", "ex", "exc", "err", "error", "exception"}
 )
 
 # The upstream unsafe-formatstring taint rule (CWE-134) has two sinks: a browser
@@ -634,6 +647,97 @@ def is_embedded_keyword_logger_credential_disclosure(
     )
 
 
+def _parse_logger_call(lines: str) -> ast.Call | None:
+    try:
+        module = ast.parse(textwrap.dedent(lines).strip())
+    except (SyntaxError, ValueError):
+        return None
+    if len(module.body) != 1:
+        return None
+    statement = module.body[0]
+    if not isinstance(statement, ast.Expr):
+        return None
+    call = statement.value
+    if not isinstance(call, ast.Call):
+        return None
+    return call
+
+
+def _logger_credential_call_details(
+    vulnerability: dict[str, Any],
+) -> tuple[str, list[ast.expr]] | None:
+    lines = vulnerability.get("extra", {}).get("lines")
+    if not isinstance(lines, str):
+        return None
+    call = _parse_logger_call(lines)
+    if call is None or len(call.keywords) > 0 or len(call.args) == 0:
+        return None
+    format_argument = call.args[0]
+    if not isinstance(format_argument, ast.Constant) or not isinstance(
+        format_argument.value, str
+    ):
+        return None
+    return format_argument.value, call.args[1:]
+
+
+def _is_logger_identifier_argument(expression: ast.expr) -> bool:
+    if isinstance(expression, ast.Constant):
+        return (
+            isinstance(expression.value, (int, float, bool)) or expression.value is None
+        )
+    if isinstance(expression, ast.Name):
+        name = expression.id.lower()
+    elif isinstance(expression, ast.Attribute):
+        name = expression.attr.lower()
+    else:
+        return False
+    return name in {"id", "ids", "pk"} or name.endswith(("_id", "_ids", "_pk"))
+
+
+def _is_logger_exception_argument(expression: ast.expr) -> bool:
+    return (
+        isinstance(expression, ast.Name)
+        and expression.id.lower() in _LOGGER_EXCEPTION_VARIABLE_NAMES
+    )
+
+
+def is_non_secret_logger_credential_disclosure(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress logger-credential findings that only interpolate non-secret values.
+
+    The upstream rule inspects only the format string, so a message naming a
+    credential keyword with a ``%s`` placeholder is reported regardless of the
+    logged values. Two verified false-positive shapes are suppressed: an
+    identifier log (the message names an ID and every interpolated value is a
+    numeric constant or an ID reference such as ``credential.id``), and a
+    credential event that logs only an exception variable (for example
+    ``"Access token refused: %s", e``). A credential-like value, string
+    literal, mixed arguments, a call that cannot be parsed or any other rule
+    keeps the finding.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _LOGGER_CREDENTIAL_DISCLOSURE_RULE
+    ):
+        return False
+    details = _logger_credential_call_details(vulnerability)
+    if details is None:
+        return False
+    format_string, arguments = details
+    if len(arguments) == 0:
+        return False
+    if _LOGGER_CREDENTIAL_ID_FORMAT_PATTERN.search(format_string) is not None and all(
+        _is_logger_identifier_argument(argument) for argument in arguments
+    ):
+        return True
+    return _LOGGER_CREDENTIAL_EVENT_FORMAT_PATTERN.search(
+        format_string
+    ) is not None and all(
+        _is_logger_exception_argument(argument) for argument in arguments
+    )
+
+
 def is_browser_console_log_unsafe_format_string(
     vulnerability: dict[str, Any],
 ) -> bool:
@@ -834,6 +938,8 @@ def parse_results(
         if is_constant_payload_wildcard_postmessage(vulnerability):
             continue
         if is_embedded_keyword_logger_credential_disclosure(vulnerability):
+            continue
+        if is_non_secret_logger_credential_disclosure(vulnerability):
             continue
         if is_mobile_asset is True and is_browser_console_log_unsafe_format_string(
             vulnerability
