@@ -2213,3 +2213,166 @@ def testLoadRuleRecommendations_tableIsWellFormed() -> None:
         assert isinstance(recommendation, str), check_id
         assert recommendation == recommendation.strip(), check_id
         assert len(recommendation) > 0, check_id
+
+
+INSECURE_FILE_PERMISSIONS_CHECK_ID = (
+    "python.lang.security.audit.insecure-file-permissions.insecure-file-permissions"
+)
+STAT_0755_MODE = (
+    "stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH"
+)
+
+
+def _insecure_file_permissions_vulnerability(
+    mode_expression: str = STAT_0755_MODE,
+    *,
+    check_id: str = INSECURE_FILE_PERMISSIONS_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a semgrep insecure-file-permissions finding for the given mode."""
+    lines = f"os.chmod(\n        shim_path,\n        {mode_expression},\n    )"
+    return {
+        "check_id": check_id,
+        "start": {"line": 237, "col": 5},
+        "end": {"line": 240, "col": 6},
+        "extra": {
+            "message": (
+                f"These permissions `{mode_expression}` are widely permissive and "
+                "grant access to more people than may be necessary. A good default "
+                "is `0o644` which gives read and write access to yourself and read "
+                "access to everyone else."
+            ),
+            "lines": lines,
+            "metavars": {"$BITS": {"abstract_content": mode_expression}},
+            "metadata": {
+                "technology": ["python"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "fix": "",
+        },
+        "path": "scanning_engine/device_service/daas/vpn.py",
+    }
+
+
+def testIsStandardExecutablePermissions_whenStat0755Mode_returnsTrue() -> None:
+    """The 0755 stat bit expression of an executable shim is suppressed."""
+    vulnerability = _insecure_file_permissions_vulnerability()
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is True
+    )
+
+
+def testIsStandardExecutablePermissions_whenNumeric0755Mode_returnsTrue() -> None:
+    """The numeric 0755 spelling is the same standard executable mode."""
+    vulnerability = _insecure_file_permissions_vulnerability("0o755")
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "mode_expression",
+    [
+        "0o777",
+        "0o775",
+        "0o757",
+        "0o4755",
+        "0o750",
+        "0o644",
+        "stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH | stat.S_IWGRP",
+        "stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH | stat.S_IWOTH",
+        "stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH | stat.S_ISUID",
+        "stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH | stat.S_ISGID",
+        "stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH | stat.S_ISVTX",
+        "current_mode",
+        "0o755 | current_mode",
+        "0o755 + 1",
+    ],
+)
+def testIsStandardExecutablePermissions_whenMorePermissiveOrDynamic_returnsFalse(
+    mode_expression: str,
+) -> None:
+    """More permissive, special-bit and dynamic modes stay reportable."""
+    vulnerability = _insecure_file_permissions_vulnerability(mode_expression)
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsStandardExecutablePermissions_whenOtherRule_returnsFalse() -> None:
+    """Only the insecure-file-permissions rule is suppressed."""
+    vulnerability = _insecure_file_permissions_vulnerability(
+        check_id="python.lang.security.audit.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsStandardExecutablePermissions_whenMetavarsMissing_returnsFalse() -> None:
+    """A finding without the permission expression is never suppressed."""
+    vulnerability = _insecure_file_permissions_vulnerability()
+    del vulnerability["extra"]["metavars"]
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testIsStandardExecutablePermissions_whenModeInvalid_returnsFalse() -> None:
+    """An unparseable permission expression is never suppressed."""
+    vulnerability = _insecure_file_permissions_vulnerability("0o755 +")
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is False
+    )
+
+
+def testParseResults_whenStandard0755Executable_suppressesFinding() -> None:
+    """The ticket's 0755 executable shim finding is suppressed end to end."""
+    json_output = {"results": [_insecure_file_permissions_vulnerability()]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenWorldWritablePermissions_keepsFinding() -> None:
+    """A more permissive mode still yields the insecure-file-permissions finding."""
+    json_output = {"results": [_insecure_file_permissions_vulnerability("0o777")]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Insecure File Permissions"
+
+
+def testParseResults_whenOtherRuleWith0755Mode_keepsFinding() -> None:
+    """The mode filter never suppresses a different check id."""
+    vulnerability = _insecure_file_permissions_vulnerability(
+        check_id="python.lang.security.audit.some-other-rule.some-other-rule"
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
