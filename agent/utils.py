@@ -171,6 +171,9 @@ _STAT_PERMISSION_BITS = {
     "S_IRUSR": 0o400,
     "S_IWUSR": 0o200,
     "S_IXUSR": 0o100,
+    "S_IREAD": 0o400,
+    "S_IWRITE": 0o200,
+    "S_IEXEC": 0o100,
     "S_IRWXU": 0o700,
     "S_IRGRP": 0o040,
     "S_IWGRP": 0o020,
@@ -770,10 +773,10 @@ def is_standard_executable_permissions_insecure_file_permissions(
     if not isinstance(expression, str) or expression.strip() == "":
         return False
     try:
-        parsed = ast.parse(expression, mode="eval")
-    except (SyntaxError, ValueError):
+        parsed = ast.parse(f"({expression})", mode="eval")
+        return _stat_permission_value(parsed.body) == _STANDARD_EXECUTABLE_FILE_MODE
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
-    return _stat_permission_value(parsed.body) == _STANDARD_EXECUTABLE_FILE_MODE
 
 
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"

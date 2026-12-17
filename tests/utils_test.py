@@ -2281,6 +2281,73 @@ def testIsStandardExecutablePermissions_whenNumeric0755Mode_returnsTrue() -> Non
 @pytest.mark.parametrize(
     "mode_expression",
     [
+        (
+            "stat.S_IRWXU\n"
+            "    | stat.S_IRGRP\n"
+            "    | stat.S_IXGRP\n"
+            "    | stat.S_IROTH\n"
+            "    | stat.S_IXOTH"
+        ),
+        (
+            "\n    stat.S_IRWXU\n"
+            "    | stat.S_IRGRP\n"
+            "    | stat.S_IXGRP\n"
+            "    | stat.S_IROTH\n"
+            "    | stat.S_IXOTH\n"
+        ),
+    ],
+)
+def testIsStandardExecutablePermissions_whenMultilineStat0755Mode_returnsTrue(
+    mode_expression: str,
+) -> None:
+    """Keyword-formatted multi-line bitwise-or expressions still resolve to 0755."""
+    vulnerability = _insecure_file_permissions_vulnerability(mode_expression)
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is True
+    )
+
+
+def testIsStandardExecutablePermissions_whenLegacyStatAliases0755Mode_returnsTrue() -> (
+    None
+):
+    """The stat.S_IREAD/S_IWRITE/S_IEXEC aliases resolve to the same 0755 mode."""
+    mode_expression = (
+        "stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC | "
+        "stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH"
+    )
+    vulnerability = _insecure_file_permissions_vulnerability(mode_expression)
+
+    assert (
+        utils.is_standard_executable_permissions_insecure_file_permissions(
+            vulnerability
+        )
+        is True
+    )
+
+
+def testIsStandardExecutablePermissions_whenDeeplyNestedMode_returnsFalse() -> None:
+    """Untrusted deeply nested or long expressions decline suppression safely."""
+    expressions = (
+        "(" * 2000 + "0o755" + ")" * 2000,
+        " | ".join(["stat.S_IRWXU"] * 2000),
+    )
+    for mode_expression in expressions:
+        vulnerability = _insecure_file_permissions_vulnerability(mode_expression)
+        assert (
+            utils.is_standard_executable_permissions_insecure_file_permissions(
+                vulnerability
+            )
+            is False
+        )
+
+
+@pytest.mark.parametrize(
+    "mode_expression",
+    [
         "0o777",
         "0o775",
         "0o757",
