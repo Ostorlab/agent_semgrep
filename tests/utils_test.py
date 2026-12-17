@@ -607,6 +607,189 @@ def testParseResults_whenCredentialNameIsPluralOrCompound_keepsFinding(
     )
 
 
+DELETE_CREDENTIAL_ID_FP_LINES = (
+    "logger.exception(\n"
+    '            "delete_test_credential failed for test_credential_id=%s",\n'
+    "            test_credential_id,\n"
+    "        )"
+)
+DELETE_CREDENTIAL_ID_FP_FORMAT_STRING = (
+    '"delete_test_credential failed for test_credential_id=%s"'
+)
+DELETED_CREDENTIAL_ID_FP_LINES = (
+    "logger.info(\n"
+    "            \"Deleted test credential with ID '%s' for organisation %s\",\n"
+    "            credential.id,\n"
+    "            organisation.id,\n"
+    "        )"
+)
+DELETED_CREDENTIAL_ID_FP_FORMAT_STRING = (
+    "\"Deleted test credential with ID '%s' for organisation %s\""
+)
+ACCESS_TOKEN_REFUSED_FP_LINES = 'logger.warning("Access token refused: %s", e)'
+ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING = '"Access token refused: %s"'
+
+
+@pytest.mark.parametrize(
+    ("lines", "format_string"),
+    [
+        (DELETE_CREDENTIAL_ID_FP_LINES, DELETE_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
+        (
+            (
+                'logger.exception("delete_test_credential failed for test_credential_id=%s", '
+                "credential.test_credential_id)"
+            ),
+            '"delete_test_credential failed for test_credential_id=%s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", credential.account_id)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", id)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", pk)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", credential.ids)',
+            '"Deleted test credential with ID %s"',
+        ),
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenLoggedValuesAreNotSecrets_returnsTrue(
+    lines: str,
+    format_string: str,
+) -> None:
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string=format_string
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'logger.info("id=%s", test_credential_id, extra=token)',
+        'logger.info("id=%s", *values)',
+        'logger.info("id=%s")',
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenCallHasUnsupportedArguments_returnsFalse(
+    lines: str,
+) -> None:
+    """Keyword, starred and missing arguments stay conservative and reportable."""
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string='"id=%s"'
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+def testIsNonSecretLoggerCredentialDisclosure_whenIdentifierLinesLackMetavar_returnsTrue() -> (
+    None
+):
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        DELETE_CREDENTIAL_ID_FP_LINES
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    ("lines", "format_string"),
+    [
+        (
+            'logger.info("token: %s", token)',
+            '"token: %s"',
+        ),
+        (
+            "logger.info(\"Deleted test credential with ID '%s'\", credential)",
+            "\"Deleted test credential with ID '%s'\"",
+        ),
+        (
+            'logger.info("test_credential_id=%s", credential)',
+            '"test_credential_id=%s"',
+        ),
+        (
+            "logger.info(\"Deleted test credential with ID '%s' for %s\", credential.id, token)",
+            "\"Deleted test credential with ID '%s' for %s\"",
+        ),
+        (
+            'logger.warning("Access token refused: %s", token)',
+            '"Access token refused: %s"',
+        ),
+        (
+            'logger.warning("Access token refused: %s", value)',
+            '"Access token refused: %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID \'%s\'", "literal")',
+            "\"Deleted test credential with ID '%s'\"",
+        ),
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenSecretMayBeLogged_returnsFalse(
+    lines: str,
+    format_string: str,
+) -> None:
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string=format_string
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+def testIsNonSecretLoggerCredentialDisclosure_whenOtherRule_returnsFalse() -> None:
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        DELETE_CREDENTIAL_ID_FP_LINES,
+        format_string=DELETE_CREDENTIAL_ID_FP_FORMAT_STRING,
+        check_id="python.lang.security.audit.some-other-rule",
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+def testIsNonSecretLoggerCredentialDisclosure_whenLinesCannotBeParsed_returnsFalse() -> (
+    None
+):
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        "not a valid python statement (",
+        format_string=DELETE_CREDENTIAL_ID_FP_FORMAT_STRING,
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    ("lines", "format_string"),
+    [
+        (DELETE_CREDENTIAL_ID_FP_LINES, DELETE_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
+        (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
+    ],
+)
+def testParseResults_whenLoggerCredentialFindingLogsNonSecretValues_suppressesFinding(
+    lines: str,
+    format_string: str,
+) -> None:
+    json_output = {
+        "results": [
+            _logger_credential_disclosure_vulnerability(
+                lines, format_string=format_string
+            )
+        ],
+        "path": "logger.py",
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
 _POSTMESSAGE_ORIGIN_VALIDATION_CHECK_ID = (
     "javascript.browser.security.insufficient-postmessage-origin-validation."
     "insufficient-postmessage-origin-validation"
@@ -2424,6 +2607,197 @@ def testParseResults_whenStandard0755Executable_suppressesFinding() -> None:
     assert list(utils.parse_results(json_output)) == []
 
 
+_INCOMPLETE_SANITIZATION_CHECK_ID = (
+    "javascript.lang.security.audit.incomplete-sanitization.incomplete-sanitization"
+)
+PERCENT_FORMATTING_FP_LINES = (
+    'typeof w == "string" && w.indexOf("%") >= 0 ? '
+    'w = parseFloat(w.replace("%", "")) / 100 * g : '
+    'typeof w == "string" && (w = parseFloat(w)), '
+    "e.virtualSize = -w - h - v, d.forEach(E => {"
+)
+
+
+def _incomplete_sanitization_vulnerability(
+    replace_char: str | None = '"%"',
+    *,
+    lines: str = PERCENT_FORMATTING_FP_LINES,
+    check_id: str = _INCOMPLETE_SANITIZATION_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an incomplete-sanitization finding with the `$CHAR` metavariable."""
+    metavars: dict[str, dict[str, str]] = {}
+    if replace_char is not None:
+        metavars["$CHAR"] = {"abstract_content": replace_char}
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": 1},
+        "end": {"line": 1, "col": len(lines.encode("utf-8")) + 1},
+        "path": "assets/public/assets/Dossier---cvZWRF.js",
+        "extra": {
+            "lines": lines,
+            "message": "`$STR.replace` method will only replace the first occurrence "
+            'when used with a string argument ("%").',
+            "metavars": metavars,
+            "metadata": {"technology": ["javascript"], "impact": "LOW"},
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsPercentFormattingIncompleteSanitization_whenPercentBeforeParseFloat_returnsTrue() -> (
+    None
+):
+    """Stripping a percent sign before parseFloat is numeric formatting, not escaping."""
+    vulnerability = _incomplete_sanitization_vulnerability()
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is True
+
+
+def testIsPercentFormattingIncompleteSanitization_whenMetavarMissing_returnsTrue() -> (
+    None
+):
+    """The exact percent-strip idiom is recovered from the lines when $CHAR is absent."""
+    vulnerability = _incomplete_sanitization_vulnerability(replace_char=None)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is True
+
+
+def testIsPercentFormattingIncompleteSanitization_whenEscapingReplacement_returnsFalse() -> (
+    None
+):
+    """Replacing `%` with an escaped value is escaping and stays reportable."""
+    lines = 'w = parseFloat(w.replace("%", "&#37;")) / 100'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenNonPercentMetavar_returnsFalse() -> (
+    None
+):
+    """A different metacharacter stays reportable even if the lines also strip `%`."""
+    lines = 'parseFloat(w.replace("%", "")); x.replace("<", "")'
+    vulnerability = _incomplete_sanitization_vulnerability('"<"', lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenNoNumericContext_returnsFalse() -> (
+    None
+):
+    """A percent-strip outside numeric parsing is not suppressed."""
+    lines = 'output = value.replace("%", "")'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenOtherRule_returnsFalse() -> None:
+    """Only the incomplete-sanitization rule is suppressed."""
+    vulnerability = _incomplete_sanitization_vulnerability(
+        check_id="javascript.lang.security.audit.some-other-rule"
+    )
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenNoExtra_returnsFalse() -> None:
+    """A finding without extra lines is never suppressed."""
+    vulnerability = {"check_id": _INCOMPLETE_SANITIZATION_CHECK_ID}
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "//100",
+        "/100/",
+        "url = '/assets/100';",
+        "url = 'https://example.com/100';",
+        "result = w / 100.5;",
+    ],
+)
+def testIsPercentFormattingIncompleteSanitization_whenIncidentalDivisionLikeText_returnsFalse(
+    context: str,
+) -> None:
+    """Comments, URLs, regex literals and decimals do not form a division context."""
+    lines = f'w = value.replace("%", ""); {context}'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenDivisionBy100_returnsTrue() -> (
+    None
+):
+    """A real operand divided by 100 is a numeric parse context."""
+    lines = 'w = value.replace("%", "") / 100'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is True
+
+
+def testIsPercentFormattingIncompleteSanitization_whenMatchHasNoEnd_returnsFalse() -> (
+    None
+):
+    """Missing match bounds cannot establish that the percent strip belongs to the finding."""
+    vulnerability = _incomplete_sanitization_vulnerability()
+    vulnerability.pop("end")
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'parseFloat(a.replace("%", "")) / 100;',
+        '/* parseFloat(a.replace("%", "")) / 100 */',
+    ],
+)
+def testParseResults_whenEscapingReplaceOutsideBenignStripMatch_keepsFinding(
+    prefix: str,
+) -> None:
+    """An unrelated percent strip on a minified line cannot mute an escaping replacement."""
+    matched = 'b.replace("%", "&#37;")'
+    lines = prefix + matched + ";"
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+    column = len(prefix.encode("utf-8")) + 1
+    vulnerability["start"] = {"line": 1, "col": column}
+    vulnerability["end"] = {"line": 1, "col": column + len(matched)}
+
+    result = list(utils.parse_results({"path": "app.js", "results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Incomplete Sanitization"
+
+
+def testParseResults_whenEscapingReplaceMatchIsNonPercent_keepsFinding() -> None:
+    """The matched span must itself be the empty `%` strip, not another replacement."""
+    lines = 'parseFloat(a.replace("%", "")) / 100; b.replace("x", "");'
+    matched = 'b.replace("x", "")'
+    vulnerability = _incomplete_sanitization_vulnerability('"x"', lines=lines)
+    column = lines.index(matched) + 1
+    vulnerability["start"] = {"line": 1, "col": column}
+    vulnerability["end"] = {"line": 1, "col": column + len(matched)}
+
+    result = list(utils.parse_results({"path": "app.js", "results": [vulnerability]}))
+
+    assert len(result) == 1
+
+
+def testParseResults_whenPercentFormattingIncompleteSanitization_suppressesFinding() -> (
+    None
+):
+    """The exact percent-formatting false positive is not reported."""
+    json_output = {
+        "path": "assets/public/assets/Dossier---cvZWRF.js",
+        "results": [_incomplete_sanitization_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
 def testParseResults_whenWorldWritablePermissions_keepsFinding() -> None:
     """A more permissive mode still yields the insecure-file-permissions finding."""
     json_output = {"results": [_insecure_file_permissions_vulnerability("0o777")]}
@@ -2443,3 +2817,20 @@ def testParseResults_whenOtherRuleWith0755Mode_keepsFinding() -> None:
     result = list(utils.parse_results({"results": [vulnerability]}))
 
     assert len(result) == 1
+
+
+def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
+    """An escaping percent replacement still yields the Incomplete Sanitization finding."""
+    json_output = {
+        "path": "app.js",
+        "results": [
+            _incomplete_sanitization_vulnerability(
+                lines='w = parseFloat(w.replace("%", "&#37;")) / 100'
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Incomplete Sanitization"
