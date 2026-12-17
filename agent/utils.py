@@ -167,6 +167,36 @@ _NASHORN_ENGINE_RESOURCE_PATH_PATTERN = re.compile(
 _WEAK_RSA_RULE = "use-of-weak-rsa-key"
 _FIREBASE_IID_SDK_PATH_PATTERN = re.compile(r"(?:^|/)com/google/firebase/iid/")
 
+# The upstream insecure-file-permissions rule flags any group/other execute
+# bit, including the conventional 0755 of an executable script or shim. Its
+# suggested 0644 mode is equally world-readable, so for a file meant to be
+# executed the only difference is the execute bit it needs and no secret is
+# exposed. Only a mode expression that resolves to exactly 0755 (no
+# group/other write and no setuid/setgid/sticky bit) is suppressed; more
+# permissive modes and dynamic expressions stay reportable.
+_INSECURE_FILE_PERMISSIONS_RULE = "insecure-file-permissions"
+_STANDARD_EXECUTABLE_FILE_MODE = 0o755
+_STAT_PERMISSION_BITS = {
+    "S_ISUID": 0o4000,
+    "S_ISGID": 0o2000,
+    "S_ISVTX": 0o1000,
+    "S_IRUSR": 0o400,
+    "S_IWUSR": 0o200,
+    "S_IXUSR": 0o100,
+    "S_IREAD": 0o400,
+    "S_IWRITE": 0o200,
+    "S_IEXEC": 0o100,
+    "S_IRWXU": 0o700,
+    "S_IRGRP": 0o040,
+    "S_IWGRP": 0o020,
+    "S_IXGRP": 0o010,
+    "S_IRWXG": 0o070,
+    "S_IROTH": 0o004,
+    "S_IWOTH": 0o002,
+    "S_IXOTH": 0o001,
+    "S_IRWXO": 0o007,
+}
+
 # The upstream incomplete-sanitization rule flags every one-shot
 # `.replace($CHAR, ...)` for a single metacharacter, warning that a non-global
 # replace could bypass output escaping. It cannot distinguish output escaping
@@ -807,6 +837,70 @@ def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
     return _FIREBASE_IID_SDK_PATH_PATTERN.search(path) is not None
 
 
+def _stat_permission_value(expression: ast.expr) -> int | None:
+    """Resolve a static bitwise-or expression of ``stat`` permission constants."""
+    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.BitOr):
+        left = _stat_permission_value(expression.left)
+        if left is None:
+            return None
+        right = _stat_permission_value(expression.right)
+        if right is None:
+            return None
+        return left | right
+    if isinstance(expression, ast.Attribute):
+        module = expression.value
+        if (
+            isinstance(module, ast.Name)
+            and module.id == "stat"
+            and expression.attr in _STAT_PERMISSION_BITS
+        ):
+            return _STAT_PERMISSION_BITS[expression.attr]
+        return None
+    if isinstance(expression, ast.Constant):
+        value = expression.value
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return None
+    return None
+
+
+def is_standard_executable_permissions_insecure_file_permissions(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an insecure-file-permissions finding for the standard 0755 mode.
+
+    The upstream rule flags any group or other execute bit, including the
+    conventional ``0755`` of an executable script or shim. Its suggested
+    ``0644`` is equally world-readable, so for a file meant to be executed the
+    only difference is the execute bit it needs and no secret is exposed. Only
+    a mode expression that resolves to exactly ``0755`` (no group/other write
+    and no setuid/setgid/sticky bit) is suppressed; more permissive modes such
+    as ``0777``, ``0775`` or ``04755`` and dynamic expressions stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _INSECURE_FILE_PERMISSIONS_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    mode = metavars.get("$BITS")
+    if not isinstance(mode, dict):
+        return False
+    expression = mode.get("abstract_content")
+    if not isinstance(expression, str) or expression.strip() == "":
+        return False
+    try:
+        parsed = ast.parse(f"({expression})", mode="eval")
+        return _stat_permission_value(parsed.body) == _STANDARD_EXECUTABLE_FILE_MODE
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+
+
 def is_percent_formatting_incomplete_sanitization(
     vulnerability: dict[str, Any],
 ) -> bool:
@@ -918,6 +1012,8 @@ def parse_results(
         ):
             continue
         if is_firebase_iid_weak_rsa(vulnerability, vulnerability_path or ""):
+            continue
+        if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
             continue
         if is_percent_formatting_incomplete_sanitization(vulnerability):
             continue
