@@ -636,6 +636,29 @@ ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING = '"Access token refused: %s"'
         (DELETE_CREDENTIAL_ID_FP_LINES, DELETE_CREDENTIAL_ID_FP_FORMAT_STRING),
         (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
         (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
+        (
+            (
+                'logger.exception("delete_test_credential failed for test_credential_id=%s", '
+                "credential.test_credential_id)"
+            ),
+            '"delete_test_credential failed for test_credential_id=%s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", credential.account_id)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", id)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", pk)',
+            '"Deleted test credential with ID %s"',
+        ),
+        (
+            'logger.info("Deleted test credential with ID %s", credential.ids)',
+            '"Deleted test credential with ID %s"',
+        ),
     ],
 )
 def testIsNonSecretLoggerCredentialDisclosure_whenLoggedValuesAreNotSecrets_returnsTrue(
@@ -647,6 +670,25 @@ def testIsNonSecretLoggerCredentialDisclosure_whenLoggedValuesAreNotSecrets_retu
     )
 
     assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'logger.info("id=%s", test_credential_id, extra=token)',
+        'logger.info("id=%s", *values)',
+        'logger.info("id=%s")',
+    ],
+)
+def testIsNonSecretLoggerCredentialDisclosure_whenCallHasUnsupportedArguments_returnsFalse(
+    lines: str,
+) -> None:
+    """Keyword, starred and missing arguments stay conservative and reportable."""
+    vulnerability = _logger_credential_disclosure_vulnerability(
+        lines, format_string='"id=%s"'
+    )
+
+    assert utils.is_non_secret_logger_credential_disclosure(vulnerability) is False
 
 
 def testIsNonSecretLoggerCredentialDisclosure_whenIdentifierLinesLackMetavar_returnsTrue() -> (

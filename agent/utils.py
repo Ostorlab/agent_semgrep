@@ -668,10 +668,11 @@ def _is_logger_identifier_argument(expression: ast.expr) -> bool:
         )
     if isinstance(expression, ast.Name):
         name = expression.id.lower()
-        return name.endswith(("_id", "_ids", "_pk"))
-    if isinstance(expression, ast.Attribute):
-        return expression.attr.lower() in {"id", "ids", "pk"}
-    return False
+    elif isinstance(expression, ast.Attribute):
+        name = expression.attr.lower()
+    else:
+        return False
+    return name in {"id", "ids", "pk"} or name.endswith(("_id", "_ids", "_pk"))
 
 
 def _is_logger_exception_argument(expression: ast.expr) -> bool:
