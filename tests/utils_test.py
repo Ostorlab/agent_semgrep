@@ -2238,6 +2238,8 @@ def _incomplete_sanitization_vulnerability(
         metavars["$CHAR"] = {"abstract_content": replace_char}
     return {
         "check_id": check_id,
+        "start": {"line": 1, "col": 1},
+        "end": {"line": 1, "col": len(lines.encode("utf-8")) + 1},
         "path": "assets/public/assets/Dossier---cvZWRF.js",
         "extra": {
             "lines": lines,
@@ -2312,6 +2314,84 @@ def testIsPercentFormattingIncompleteSanitization_whenNoExtra_returnsFalse() -> 
     vulnerability = {"check_id": _INCOMPLETE_SANITIZATION_CHECK_ID}
 
     assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "//100",
+        "/100/",
+        "url = '/assets/100';",
+        "url = 'https://example.com/100';",
+        "result = w / 100.5;",
+    ],
+)
+def testIsPercentFormattingIncompleteSanitization_whenIncidentalDivisionLikeText_returnsFalse(
+    context: str,
+) -> None:
+    """Comments, URLs, regex literals and decimals do not form a division context."""
+    lines = f'w = value.replace("%", ""); {context}'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+def testIsPercentFormattingIncompleteSanitization_whenDivisionBy100_returnsTrue() -> (
+    None
+):
+    """A real operand divided by 100 is a numeric parse context."""
+    lines = 'w = value.replace("%", "") / 100'
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is True
+
+
+def testIsPercentFormattingIncompleteSanitization_whenMatchHasNoEnd_returnsFalse() -> (
+    None
+):
+    """Missing match bounds cannot establish that the percent strip belongs to the finding."""
+    vulnerability = _incomplete_sanitization_vulnerability()
+    vulnerability.pop("end")
+
+    assert utils.is_percent_formatting_incomplete_sanitization(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'parseFloat(a.replace("%", "")) / 100;',
+        '/* parseFloat(a.replace("%", "")) / 100 */',
+    ],
+)
+def testParseResults_whenEscapingReplaceOutsideBenignStripMatch_keepsFinding(
+    prefix: str,
+) -> None:
+    """An unrelated percent strip on a minified line cannot mute an escaping replacement."""
+    matched = 'b.replace("%", "&#37;")'
+    lines = prefix + matched + ";"
+    vulnerability = _incomplete_sanitization_vulnerability(lines=lines)
+    column = len(prefix.encode("utf-8")) + 1
+    vulnerability["start"] = {"line": 1, "col": column}
+    vulnerability["end"] = {"line": 1, "col": column + len(matched)}
+
+    result = list(utils.parse_results({"path": "app.js", "results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Incomplete Sanitization"
+
+
+def testParseResults_whenEscapingReplaceMatchIsNonPercent_keepsFinding() -> None:
+    """The matched span must itself be the empty `%` strip, not another replacement."""
+    lines = 'parseFloat(a.replace("%", "")) / 100; b.replace("x", "");'
+    matched = 'b.replace("x", "")'
+    vulnerability = _incomplete_sanitization_vulnerability('"x"', lines=lines)
+    column = lines.index(matched) + 1
+    vulnerability["start"] = {"line": 1, "col": column}
+    vulnerability["end"] = {"line": 1, "col": column + len(matched)}
+
+    result = list(utils.parse_results({"path": "app.js", "results": [vulnerability]}))
+
+    assert len(result) == 1
 
 
 def testParseResults_whenPercentFormattingIncompleteSanitization_suppressesFinding() -> (

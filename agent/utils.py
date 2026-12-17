@@ -169,7 +169,8 @@ _PERCENT_STRIP_REPLACE_PATTERN = re.compile(
 )
 _PERCENT_NUMERIC_CONTEXT_PATTERN = re.compile(
     r"""(?:\bparseFloat\s*\(|\bparseInt\s*\(|\bNumber\s*\(|"""
-    r"""\.endsWith\s*\(\s*["']%["']\s*\)|/\s*100(?!\d))"""
+    r"""\.endsWith\s*\(\s*["']%["']\s*\)|"""
+    r"""(?:(?<![\w$./:])[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*|[)\]])\s*/\s*100(?![\d./]))"""
 )
 
 RISK_RATING_MAPPING = {
@@ -732,7 +733,10 @@ def is_percent_formatting_incomplete_sanitization(
             replaced_char = str(char_metavar.get("abstract_content", ""))
     if replaced_char != "" and "%" not in replaced_char:
         return False
-    if _PERCENT_STRIP_REPLACE_PATTERN.search(lines) is None:
+    source = _matched_source(vulnerability)
+    if source is None:
+        return False
+    if _PERCENT_STRIP_REPLACE_PATTERN.search(source) is None:
         return False
     return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
 
