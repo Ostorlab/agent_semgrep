@@ -216,6 +216,17 @@ _PERCENT_NUMERIC_CONTEXT_PATTERN = re.compile(
     r"""(?:(?<![\w$./:])[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*|[)\]])\s*/\s*100(?![\d./]))"""
 )
 
+# The upstream regex rule `detect-insecure-websocket` matches every `ws://`
+# token, including a scheme mentioned as a word inside human-readable
+# documentation prose (for example a translated scan-category description
+# saying that unencrypted `ws://` connections are not used). A real WebSocket
+# URL always has an authority (or the closing quote of a scheme literal)
+# immediately after `://`, so a `ws://` bounded by whitespace on both sides is
+# a standalone token in prose, not an endpoint. Only that rule and only such
+# a whitespace-bounded match are suppressed; real endpoint literals and every
+# other rule stay reportable.
+_DETECT_INSECURE_WEBSOCKET_RULE = "detect-insecure-websocket"
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -939,6 +950,47 @@ def is_percent_formatting_incomplete_sanitization(
     return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
 
 
+def is_prose_mention_insecure_websocket(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a whitespace-bounded `ws://` mention inside documentation prose.
+
+    The upstream regex rule matches every `ws://` token, including a scheme
+    mentioned as a word in a natural-language description string. A real
+    WebSocket URL always has an authority (or the closing quote of a scheme
+    literal) immediately after `://`; only a standalone token bounded by
+    whitespace on both sides is prose. Only the detect-insecure-websocket rule
+    is suppressed, and real endpoint literals and other rules stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _DETECT_INSECURE_WEBSOCKET_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str):
+        return False
+    if _matched_source(vulnerability) != "ws://":
+        return False
+    start = vulnerability.get("start")
+    end = vulnerability.get("end")
+    if not isinstance(start, dict) or not isinstance(end, dict):
+        return False
+    start_col = start.get("col")
+    end_col = end.get("col")
+    if not isinstance(start_col, int) or not isinstance(end_col, int):
+        return False
+    encoded = lines.encode("utf-8")
+    before_index = start_col - 2
+    after_index = end_col - 1
+    if before_index < 0 or after_index >= len(encoded):
+        return False
+    before = encoded[before_index : before_index + 1]
+    after = encoded[after_index : after_index + 1]
+    return before in (b" ", b"\t") and after in (b" ", b"\t")
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1016,6 +1068,8 @@ def parse_results(
         if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
             continue
         if is_percent_formatting_incomplete_sanitization(vulnerability):
+            continue
+        if is_prose_mention_insecure_websocket(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
