@@ -216,6 +216,20 @@ _PERCENT_NUMERIC_CONTEXT_PATTERN = re.compile(
     r"""(?:(?<![\w$./:])[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*|[)\]])\s*/\s*100(?![\d./]))"""
 )
 
+# The upstream missing-integrity rule flags any <link> or <script> whose
+# external src/href lacks an integrity attribute. A <link rel="canonical">
+# is a metadata hint that loads no subresource, so SRI does not apply; the
+# rule simply does not exclude that link relation. Only the missing-integrity
+# rule and only a <link> tag whose sole rel value is "canonical" are
+# suppressed; executable/resource links and every other rule stay reportable.
+_MISSING_INTEGRITY_RULE = "missing-integrity"
+_LINK_TAG_PATTERN = re.compile(
+    r"<link\b(?P<attributes>[^>]*)>", re.IGNORECASE | re.DOTALL
+)
+_HTML_ATTRIBUTE_PATTERN = re.compile(
+    r"""([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
+)
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -939,6 +953,88 @@ def is_percent_formatting_incomplete_sanitization(
     return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
 
 
+def _matched_tag_source(vulnerability: dict[str, Any]) -> str | None:
+    """Read the exact matched source span, including tags spanning several lines."""
+    lines = vulnerability.get("extra", {}).get("lines")
+    start = vulnerability.get("start", {})
+    end = vulnerability.get("end", {})
+    if (
+        not isinstance(lines, str)
+        or not isinstance(start.get("line"), int)
+        or not isinstance(end.get("line"), int)
+        or start["line"] < 1
+        or end["line"] < start["line"]
+        or not isinstance(start.get("col"), int)
+        or not isinstance(end.get("col"), int)
+    ):
+        return None
+    source_lines = lines.splitlines(keepends=True)
+    line_count = end["line"] - start["line"] + 1
+    if len(source_lines) != line_count:
+        return None
+    encoded_lines = [line.encode("utf-8") for line in source_lines]
+    start_col = start["col"]
+    end_col = end["col"]
+    if line_count == 1:
+        line = encoded_lines[0]
+        if not 1 <= start_col < end_col <= len(line) + 1:
+            return None
+        span = line[start_col - 1 : end_col - 1]
+    else:
+        first_line = encoded_lines[0]
+        last_line = encoded_lines[-1]
+        if not 1 <= start_col <= len(first_line) + 1:
+            return None
+        if not 1 <= end_col <= len(last_line) + 1:
+            return None
+        span = (
+            first_line[start_col - 1 :]
+            + b"".join(encoded_lines[1:-1])
+            + last_line[: end_col - 1]
+        )
+    try:
+        return span.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _link_rel_values(attributes: str) -> list[str]:
+    """Extract every rel attribute value from an HTML tag's attribute string."""
+    rel_values: list[str] = []
+    for attribute in _HTML_ATTRIBUTE_PATTERN.finditer(attributes):
+        if attribute.group(1).lower() != "rel":
+            continue
+        value = attribute.group(2)
+        if value is None:
+            value = attribute.group(3)
+        if value is None:
+            value = attribute.group(4)
+        rel_values.append(value if value is not None else "")
+    return rel_values
+
+
+def is_canonical_link_missing_integrity(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a missing-integrity finding on a canonical metadata link.
+
+    The upstream rule flags every external <link> or <script> without an
+    integrity attribute. A ``<link rel="canonical" href="...">`` is a metadata
+    hint that never fetches a subresource, so the integrity requirement does not
+    apply. Only the missing-integrity rule and only a <link> tag whose single rel
+    value is ``canonical`` (case-insensitive) are suppressed; stylesheets,
+    scripts, other link relations and other rules stay reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _MISSING_INTEGRITY_RULE:
+        return False
+    source = _matched_tag_source(vulnerability)
+    if source is None:
+        return False
+    tag = _LINK_TAG_PATTERN.fullmatch(source)
+    if tag is None:
+        return False
+    rel_values = _link_rel_values(tag.group("attributes"))
+    return len(rel_values) == 1 and rel_values[0].strip().lower() == "canonical"
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1016,6 +1112,8 @@ def parse_results(
         if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
             continue
         if is_percent_formatting_incomplete_sanitization(vulnerability):
+            continue
+        if is_canonical_link_missing_integrity(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
