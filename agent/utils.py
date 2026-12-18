@@ -216,6 +216,14 @@ _PERCENT_NUMERIC_CONTEXT_PATTERN = re.compile(
     r"""(?:(?<![\w$./:])[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*|[)\]])\s*/\s*100(?![\d./]))"""
 )
 
+# The upstream avoid-pickle rule matches any `pickle.$FUNC(...)` or
+# `_pickle.$FUNC(...)` call, including serialization with `dump`/`dumps`. The
+# code-execution risk the rule describes is in deserializing untrusted data
+# (`load`, `loads`, `Unpickler`), not in serializing trusted local data. Only
+# the avoid-pickle rule and the serialization functions are suppressed.
+_PICKLE_SERIALIZATION_RULE = "avoid-pickle"
+_PICKLE_SERIALIZATION_FUNCTIONS = frozenset({"dump", "dumps"})
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -939,6 +947,36 @@ def is_percent_formatting_incomplete_sanitization(
     return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
 
 
+def is_pickle_serialization_avoid_pickle(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an avoid-pickle finding for a serialization-only pickle call.
+
+    The upstream rule matches any ``pickle.$FUNC(...)`` / ``_pickle.$FUNC(...)``
+    call, including serialization through ``dump`` and ``dumps``. The
+    code-execution risk the rule describes is in deserializing untrusted data
+    (``load``, ``loads``, ``Unpickler``), not in serializing trusted local data.
+    Only the ``avoid-pickle`` rule and the ``dump``/``dumps`` functions are
+    suppressed; deserialization and every other function stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _PICKLE_SERIALIZATION_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    function = metavars.get("$FUNC")
+    if not isinstance(function, dict):
+        return False
+    name = function.get("abstract_content")
+    return isinstance(name, str) and name in _PICKLE_SERIALIZATION_FUNCTIONS
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1016,6 +1054,8 @@ def parse_results(
         if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
             continue
         if is_percent_formatting_incomplete_sanitization(vulnerability):
+            continue
+        if is_pickle_serialization_avoid_pickle(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue

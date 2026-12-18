@@ -2834,3 +2834,162 @@ def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Incomplete Sanitization"
+
+
+PICKLE_CHECK_ID = "python.lang.security.deserialization.pickle.avoid-pickle"
+PICKLE_DUMP_FP_LINES = (
+    "pickle.dump(\n"
+    "                {\n"
+    '                    "text_metadata": self.text_metadata,\n'
+    "                },\n"
+    "                f,\n"
+    "            )"
+)
+
+
+def _pickle_vulnerability(
+    function_name: str | None = "dump",
+    *,
+    lines: str | None = None,
+    check_id: str = PICKLE_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an avoid-pickle finding with the `$FUNC` metavariable."""
+    if lines is None:
+        lines = (
+            f"pickle.{function_name}(data, f)"
+            if function_name is not None
+            else "pickle(data, f)"
+        )
+    metavars: dict[str, dict[str, str]] = {}
+    if function_name is not None:
+        metavars["$FUNC"] = {"abstract_content": function_name}
+    return {
+        "check_id": check_id,
+        "start": {"line": 147, "col": 13},
+        "end": {"line": 153, "col": 14},
+        "path": "reporting_engine/copilot/agent/docs/indexer.py",
+        "extra": {
+            "lines": lines,
+            "message": (
+                "Avoid using `pickle`, which is known to lead to code execution "
+                "vulnerabilities. When unpickling, the serialized data could be "
+                "manipulated to run arbitrary code. Instead, consider serializing "
+                "the relevant data as JSON or a similar text-based serialization "
+                "format."
+            ),
+            "metavars": metavars,
+            "metadata": {
+                "technology": ["python"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsPickleSerializationAvoidPickle_whenPickleDump_returnsTrue() -> None:
+    """Serializing local index metadata with pickle.dump is not deserialization."""
+    vulnerability = _pickle_vulnerability(lines=PICKLE_DUMP_FP_LINES)
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is True
+
+
+def testIsPickleSerializationAvoidPickle_whenPickleDumps_returnsTrue() -> None:
+    """Serializing to bytes with pickle.dumps has the same serialization-only risk."""
+    vulnerability = _pickle_vulnerability("dumps")
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is True
+
+
+def testIsPickleSerializationAvoidPickle_whenAliasedDump_returnsTrue() -> None:
+    """An aliased pickle import still binds the serialization function name."""
+    vulnerability = _pickle_vulnerability("dump", lines="p.dump(data, f)")
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "function_name", ["load", "loads", "Unpickler", "Pickler", "open"]
+)
+def testIsPickleSerializationAvoidPickle_whenNotSerialization_returnsFalse(
+    function_name: str,
+) -> None:
+    """Deserialization and every other pickle function stay reportable."""
+    vulnerability = _pickle_vulnerability(function_name)
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenOtherRule_returnsFalse() -> None:
+    """Only the avoid-pickle rule is suppressed."""
+    vulnerability = _pickle_vulnerability(
+        check_id="python.lang.security.deserialization.some-other-rule"
+    )
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenMetavarMissing_returnsFalse() -> None:
+    """A finding without the matched function name is never suppressed."""
+    vulnerability = _pickle_vulnerability(function_name=None)
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenExtraMissing_returnsFalse() -> None:
+    """A finding without extra data is never suppressed."""
+    vulnerability = {"check_id": PICKLE_CHECK_ID}
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenMetavarsMissing_returnsFalse() -> None:
+    """A finding without metavariables is never suppressed."""
+    vulnerability = _pickle_vulnerability()
+    del vulnerability["extra"]["metavars"]
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenMetavarNotString_returnsFalse() -> None:
+    """A malformed function metavariable is never suppressed."""
+    vulnerability = _pickle_vulnerability()
+    vulnerability["extra"]["metavars"]["$FUNC"] = {"abstract_content": 1}
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testParseResults_whenPickleDump_suppressesFinding() -> None:
+    """The ticket's pickle.dump serialization finding is suppressed end to end."""
+    json_output = {
+        "path": "reporting_engine/copilot/agent/docs/indexer.py",
+        "results": [_pickle_vulnerability(lines=PICKLE_DUMP_FP_LINES)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenPickleLoad_keepsFinding() -> None:
+    """A pickle.load deserialization finding still yields the Avoid Pickle finding."""
+    json_output = {
+        "path": "reporting_engine/copilot/agent/docs/indexer.py",
+        "results": [_pickle_vulnerability("load", lines="pickle.load(f)")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Avoid Pickle"
+
+
+def testParseResults_whenOtherRuleUsesPickleDump_keepsFinding() -> None:
+    """The filter never suppresses a different check id."""
+    vulnerability = _pickle_vulnerability(
+        check_id="python.lang.security.deserialization.some-other-rule"
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Some Other Rule"
