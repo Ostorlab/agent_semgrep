@@ -2834,3 +2834,253 @@ def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Incomplete Sanitization"
+
+
+_REACT_DANGEROUSLY_SET_INNER_HTML_CHECK_ID = (
+    "typescript.react.security.audit.react-dangerouslysetinnerhtml."
+    "react-dangerouslysetinnerhtml"
+)
+REACT_DANGEROUSLY_SET_INNER_HTML_FP_LINES = (
+    "        <span dangerouslySetInnerHTML={{ __html: sanitizedCellValue }} />"
+)
+
+
+def _react_dangerously_set_inner_html_vulnerability(
+    lines: str = REACT_DANGEROUSLY_SET_INNER_HTML_FP_LINES,
+    *,
+    expression: str = "sanitizedCellValue",
+    check_id: str = _REACT_DANGEROUSLY_SET_INNER_HTML_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a React dangerouslySetInnerHTML finding matching ``expression``."""
+    start_col = lines.index(expression) + 1
+    end_col = start_col + len(expression)
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": start_col},
+        "end": {"line": 1, "col": end_col},
+        "path": (
+            "wazuh-dashboard/src/plugins/agent_traces/public/components/"
+            "data_table/table_cell/non_filterable_table_cell.tsx"
+        ),
+        "extra": {
+            "lines": lines,
+            "message": (
+                "Detection of dangerouslySetInnerHTML from non-constant definition. "
+                "This can inadvertently expose users to cross-site scripting (XSS)."
+            ),
+            "metadata": {
+                "technology": ["typescript", "react"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenTicketSnippet_returnsTrue() -> (
+    None
+):
+    """The table cell binding a sanitized prop is the ticket's false positive."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability()
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "sanitizedCellValue",
+        "sanitizedContent",
+        "sanitizedHtml",
+        "sanitisedValue",
+    ],
+)
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenSanitizedIdentifier_returnsTrue(
+    expression: str,
+) -> None:
+    """A bare identifier explicitly named as sanitized is suppressed."""
+    lines = f"<span dangerouslySetInnerHTML={{{{ __html: {expression} }}}} />"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression=expression
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability) is True
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenShortCheckId_returnsTrue() -> (
+    None
+):
+    """The local opengrep output uses the bare rule id."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        check_id="react-dangerouslysetinnerhtml"
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "cellValue",
+        "value as string",
+        "output",
+        "setting.description || ''",
+        "props.sanitizedCellValue",
+        "sanitizedCellValue + rawHtml",
+        "sanitizedCellValue()",
+        "sanitizeCellValue(raw)",
+        "sanitized",
+        "_sanitizedCellValue",
+    ],
+)
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenRawOrCompoundExpression_returnsFalse(
+    expression: str,
+) -> None:
+    """Raw bindings, property accesses, calls and expressions stay reportable."""
+    lines = f"<span dangerouslySetInnerHTML={{{{ __html: {expression} }}}} />"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression=expression
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenRawBindingWithSanitizedComment_returnsFalse() -> (
+    None
+):
+    """Only the matched __html expression counts, not another token on the line."""
+    lines = "dangerouslySetInnerHTML={{ __html: rawValue /* sanitizedCellValue */ }}"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression="rawValue"
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the react-dangerouslysetinnerhtml rule is suppressed."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        check_id="typescript.react.security.audit.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenExtraMissing_returnsFalse() -> (
+    None
+):
+    """A finding without extra lines is never suppressed."""
+    vulnerability: dict[str, Any] = {
+        "check_id": _REACT_DANGEROUSLY_SET_INNER_HTML_CHECK_ID
+    }
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenLinesMissing_returnsFalse() -> (
+    None
+):
+    """Missing lines cannot establish the matched identifier."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability()
+    del vulnerability["extra"]["lines"]
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenBoundsMissing_returnsFalse() -> (
+    None
+):
+    """Ambiguous match bounds are retained conservatively."""
+    for key in ("start", "end"):
+        vulnerability = _react_dangerously_set_inner_html_vulnerability()
+        vulnerability.pop(key)
+        assert (
+            utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+            is False
+        )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenMultiline_returnsFalse() -> (
+    None
+):
+    """A multi-line binding is not matched by the single-line source helper."""
+    lines = "<span\n  dangerouslySetInnerHTML={{ __html: sanitizedCellValue }}\n/>"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(lines)
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenSanitizedValueReactDangerouslySetInnerHtml_suppressesFinding() -> (
+    None
+):
+    """The exact ticket finding is not reported."""
+    json_output = {"results": [_react_dangerously_set_inner_html_vulnerability()]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenSanitizedContentReactDangerouslySetInnerHtml_suppressesFinding() -> (
+    None
+):
+    """The sibling sanitizedContent binding is suppressed too."""
+    lines = "        dangerouslySetInnerHTML={{ __html: sanitizedContent }}"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression="sanitizedContent"
+    )
+    json_output = {"results": [vulnerability]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenRawReactDangerouslySetInnerHtml_keepsFinding() -> None:
+    """A raw parameter binding still yields the React finding."""
+    lines = "<span dangerouslySetInnerHTML={{ __html: cellValue }} />"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression="cellValue"
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "React Dangerouslysetinnerhtml"
+
+
+def testParseResults_whenOtherRuleWithSanitizedValue_keepsFinding() -> None:
+    """The filter never suppresses a different check id."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        check_id="typescript.react.security.audit.some-other-rule.some-other-rule"
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Some Other Rule"
