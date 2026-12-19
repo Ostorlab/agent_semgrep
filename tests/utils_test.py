@@ -2836,6 +2836,1016 @@ def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
     assert findings[0].entry.title == "Incomplete Sanitization"
 
 
+_NON_LITERAL_REGEXP_CHECK_ID = (
+    "javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp"
+)
+NON_LITERAL_REGEXP_FP_LINES = (
+    "    citationPattern = new RegExp(\n"
+    "                `(^|[^A-Za-z0-9_])(id${escapedId})(?=$|[^A-Za-z0-9_])`,\n"
+    "                'g'\n"
+    "            );"
+)
+
+
+def _non_literal_regexp_vulnerability(
+    lines: str = NON_LITERAL_REGEXP_FP_LINES,
+    *,
+    tainted_arg: str | None = "docs",
+    check_id: str = _NON_LITERAL_REGEXP_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a semgrep detect-non-literal-regexp finding for the given sink."""
+    split_lines = lines.splitlines()
+    first_line = split_lines[0] if split_lines else ""
+    caller = "new RegExp(" if "new RegExp(" in first_line else "RegExp("
+    start_col = first_line.find(caller) + 1 if caller in first_line else 1
+    if len(split_lines) == 1:
+        end_col = len(first_line.encode("utf-8")) + 1
+    else:
+        end_col = len(split_lines[-1].encode("utf-8"))
+    metavars: dict[str, dict[str, str]] = {}
+    if tainted_arg is not None:
+        metavars["$ARG"] = {"abstract_content": tainted_arg}
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": start_col},
+        "end": {"line": len(split_lines), "col": end_col},
+        "path": "assets/public/app/js/components/ai/utils.js",
+        "extra": {
+            "message": (
+                "RegExp() called with a `docs` function argument, this might "
+                "allow an attacker to cause a Regular Expression Denial-of-Service."
+            ),
+            "lines": lines,
+            "metavars": metavars,
+            "metadata": {"technology": ["javascript"], "impact": "MEDIUM"},
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenTicketPattern_returnsTrue() -> (
+    None
+):
+    """The ticket's escaped-identifier template pattern is quantifier-free."""
+    vulnerability = _non_literal_regexp_vulnerability()
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenSanitizedIdentifier_returnsTrue() -> (
+    None
+):
+    """Another explicitly escaped/sanitized identifier interpolation is suppressed."""
+    lines = "citationPattern = new RegExp(`(^|x)(id${sanitizedId})(?=x|y)`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenConcatenatedParameter_returnsFalse() -> (
+    None
+):
+    """The rule's concatenated raw parameter case is a real candidate and stays."""
+    lines = 'const reg = new RegExp("\\\\w+" + name);'
+    vulnerability = _non_literal_regexp_vulnerability(lines, tainted_arg="name")
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenUnescapedIdentifier_returnsFalse() -> (
+    None
+):
+    """An identifier not named as escaped stays reportable."""
+    lines = "citationPattern = new RegExp(`(^|x)(id${name})(?=x|y)`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenTaintedParameterDirectlyInterpolated_returnsFalse() -> (
+    None
+):
+    """An escaped-looking function parameter used directly was never transformed."""
+    lines = "citationPattern = new RegExp(`(^|x)(id${escapedId})(?=x|y)`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines, tainted_arg="escapedId")
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "`(id${escapedId})+$`",
+        "`(id${escapedId})*$`",
+        "`(id${escapedId})?$`",
+        "`(id${escapedId}){2,}$`",
+        "`(a+)+${escapedId}$`",
+        "`(a\\+)\\+${escapedId}$`",
+        "`(a\\x2b)${escapedId}$`",
+        "`(a\\u002b)${escapedId}$`",
+    ],
+)
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenQuantifier_returnsFalse(
+    pattern: str,
+) -> None:
+    """Any static quantifier can make the built regex backtrack and stays reported."""
+    lines = f"citationPattern = new RegExp({pattern}, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenBackslashEscapedPlus_returnsTrue() -> (
+    None
+):
+    """An escaped backslash keeps a JS regex `+` escaped and linear."""
+    lines = "citationPattern = new RegExp(`(a\\\\+)(id${escapedId})$`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenComplexInterpolation_returnsFalse() -> (
+    None
+):
+    """A computed interpolation is not a known escaped identifier."""
+    lines = "citationPattern = new RegExp(`(id${escapeRegExp(docs)})`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenMetavarMissing_returnsFalse() -> (
+    None
+):
+    """Without the tainted argument metavar, direct interpolation cannot be ruled out."""
+    vulnerability = _non_literal_regexp_vulnerability(tainted_arg=None)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the detect-non-literal-regexp rule is suppressed."""
+    vulnerability = _non_literal_regexp_vulnerability(
+        check_id="javascript.lang.security.audit.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenNoExtra_returnsFalse() -> (
+    None
+):
+    """A finding without extra lines is never suppressed."""
+    vulnerability = {"check_id": _NON_LITERAL_REGEXP_CHECK_ID}
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenMatchHasNoEnd_returnsFalse() -> (
+    None
+):
+    """Missing match bounds cannot establish which call is the finding."""
+    vulnerability = _non_literal_regexp_vulnerability()
+    vulnerability.pop("end")
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenEscapedTemplateRegexp_suppressesFinding() -> None:
+    """The ticket's false positive is not reported end to end."""
+    json_output = {
+        "path": "assets/public/app/js/components/ai/utils.js",
+        "results": [_non_literal_regexp_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenGenuineNonLiteralRegexp_keepsFinding() -> None:
+    """A concatenated raw parameter still yields the finding."""
+    lines = 'const reg = new RegExp("\\\\w+" + name);'
+    json_output = {
+        "path": "app.js",
+        "results": [_non_literal_regexp_vulnerability(lines, tainted_arg="name")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
+def testParseResults_whenQuantifierTemplateRegexp_keepsFinding() -> None:
+    """A template pattern carrying a quantifier still yields the finding."""
+    lines = "citationPattern = new RegExp(`(id${escapedId})+$`, 'g');"
+    json_output = {
+        "path": "app.js",
+        "results": [_non_literal_regexp_vulnerability(lines)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
+def testParseResults_whenMinifiedLineHasUnrelatedSafeTemplateRegexp_keepsFinding() -> (
+    None
+):
+    """The exact sink span must be the safe template call, not another call on the line."""
+    lines = (
+        "const ok = new RegExp(`(id${escapedId})`, 'g'); "
+        'const bad = new RegExp("\\\\w+" + name);'
+    )
+    vulnerability = _non_literal_regexp_vulnerability(lines, tainted_arg="name")
+    bad_start = lines.index('new RegExp("')
+    bad_end = lines.index(";", bad_start)
+    vulnerability["start"] = {"line": 1, "col": bad_start + 1}
+    vulnerability["end"] = {"line": 1, "col": bad_end + 1}
+
+    result = list(utils.parse_results({"path": "app.js", "results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
+_INSECURE_WEBSOCKET_CHECK_ID = (
+    "javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket"
+)
+INSECURE_WEBSOCKET_PROSE_LINE = '        " no se usan conexiones ws:// sin cifrar."'
+
+
+def _insecure_websocket_vulnerability(
+    lines: str,
+    *,
+    check_id: str = _INSECURE_WEBSOCKET_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a detect-insecure-websocket finding with exact match bounds."""
+    start_index = lines.rfind("ws://")
+    start_col = len(lines[:start_index].encode("utf-8")) + 1
+    end_col = start_col + len(b"ws://")
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": start_col},
+        "end": {"line": 1, "col": end_col},
+        "path": (
+            "reporting_engine/reporting_engine/scan_categories/categories/es/"
+            "owasp_asvs_5_0.py"
+        ),
+        "extra": {
+            "lines": lines,
+            "message": "Insecure WebSocket Detected. WebSocket Secure (wss) "
+            "should be used for all WebSocket connections.",
+            "metadata": {"technology": ["regex"], "impact": "MEDIUM"},
+            "severity": "ERROR",
+        },
+    }
+
+
+def testIsProseMentionInsecureWebsocket_whenSentenceMentionsScheme_returnsTrue() -> (
+    None
+):
+    """A ws:// token bounded by spaces is documentation prose, not an endpoint."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is True
+
+
+def testIsProseMentionInsecureWebsocket_whenOtherRule_returnsFalse() -> None:
+    """Only the detect-insecure-websocket rule is suppressed."""
+    vulnerability = _insecure_websocket_vulnerability(
+        INSECURE_WEBSOCKET_PROSE_LINE,
+        check_id="javascript.lang.security.some-other-rule",
+    )
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenNoExtra_returnsFalse() -> None:
+    """A finding without extra lines is never suppressed."""
+    vulnerability = {"check_id": _INSECURE_WEBSOCKET_CHECK_ID}
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenMatchHasNoEnd_returnsFalse() -> None:
+    """Missing match bounds cannot establish that the mention is whitespace-bounded."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+    vulnerability.pop("end")
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenStartIsNone_returnsFalse() -> None:
+    """A non-dict start bound keeps the finding without raising."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+    vulnerability["start"] = None
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'var scheme = "ws://";',
+        'uri = "ws://example.com/socket"',
+        'url = "ws://" + host',
+        'const socket = new WebSocket("ws://example.com")',
+        "ws://example.com/path",
+    ],
+)
+def testIsProseMentionInsecureWebsocket_whenRealEndpoint_returnsFalse(
+    lines: str,
+) -> None:
+    """Real endpoint literals and concatenations stay reportable."""
+    vulnerability = _insecure_websocket_vulnerability(lines)
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'var scheme = "ws://";',
+        'uri = "ws://example.com/socket"',
+        'url = "ws://" + host',
+    ],
+)
+def testParseResults_whenRealInsecureWebsocket_keepsFinding(lines: str) -> None:
+    """Real ws:// usage still yields the Detect Insecure Websocket finding."""
+    result = list(
+        utils.parse_results({"results": [_insecure_websocket_vulnerability(lines)]})
+    )
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Insecure Websocket"
+
+
+def testParseResults_whenProseMentionsInsecureWebsocket_suppressesFinding() -> None:
+    """The ticket's documentation-prose false positive is not reported."""
+    json_output = {
+        "path": (
+            "reporting_engine/reporting_engine/scan_categories/categories/es/"
+            "owasp_asvs_5_0.py"
+        ),
+        "results": [_insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+PICKLE_CHECK_ID = "python.lang.security.deserialization.pickle.avoid-pickle"
+PICKLE_DUMP_FP_LINES = (
+    "pickle.dump(\n"
+    "                {\n"
+    '                    "text_metadata": self.text_metadata,\n'
+    "                },\n"
+    "                f,\n"
+    "            )"
+)
+
+
+def _pickle_vulnerability(
+    function_name: str | None = "dump",
+    *,
+    lines: str | None = None,
+    check_id: str = PICKLE_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an avoid-pickle finding with the `$FUNC` metavariable."""
+    if lines is None:
+        lines = (
+            f"pickle.{function_name}(data, f)"
+            if function_name is not None
+            else "pickle(data, f)"
+        )
+    metavars: dict[str, dict[str, str]] = {}
+    if function_name is not None:
+        metavars["$FUNC"] = {"abstract_content": function_name}
+    return {
+        "check_id": check_id,
+        "start": {"line": 147, "col": 13},
+        "end": {"line": 153, "col": 14},
+        "path": "reporting_engine/copilot/agent/docs/indexer.py",
+        "extra": {
+            "lines": lines,
+            "message": (
+                "Avoid using `pickle`, which is known to lead to code execution "
+                "vulnerabilities. When unpickling, the serialized data could be "
+                "manipulated to run arbitrary code. Instead, consider serializing "
+                "the relevant data as JSON or a similar text-based serialization "
+                "format."
+            ),
+            "metavars": metavars,
+            "metadata": {
+                "technology": ["python"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsPickleSerializationAvoidPickle_whenPickleDump_returnsTrue() -> None:
+    """Serializing local index metadata with pickle.dump is not deserialization."""
+    vulnerability = _pickle_vulnerability(lines=PICKLE_DUMP_FP_LINES)
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is True
+
+
+def testIsPickleSerializationAvoidPickle_whenPickleDumps_returnsTrue() -> None:
+    """Serializing to bytes with pickle.dumps has the same serialization-only risk."""
+    vulnerability = _pickle_vulnerability("dumps")
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is True
+
+
+def testIsPickleSerializationAvoidPickle_whenAliasedDump_returnsTrue() -> None:
+    """An aliased pickle import still binds the serialization function name."""
+    vulnerability = _pickle_vulnerability("dump", lines="p.dump(data, f)")
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "function_name", ["load", "loads", "Unpickler", "Pickler", "open"]
+)
+def testIsPickleSerializationAvoidPickle_whenNotSerialization_returnsFalse(
+    function_name: str,
+) -> None:
+    """Deserialization and every other pickle function stay reportable."""
+    vulnerability = _pickle_vulnerability(function_name)
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenOtherRule_returnsFalse() -> None:
+    """Only the avoid-pickle rule is suppressed."""
+    vulnerability = _pickle_vulnerability(
+        check_id="python.lang.security.deserialization.some-other-rule"
+    )
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenMetavarMissing_returnsFalse() -> None:
+    """A finding without the matched function name is never suppressed."""
+    vulnerability = _pickle_vulnerability(function_name=None)
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenExtraMissing_returnsFalse() -> None:
+    """A finding without extra data is never suppressed."""
+    vulnerability = {"check_id": PICKLE_CHECK_ID}
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenMetavarsMissing_returnsFalse() -> None:
+    """A finding without metavariables is never suppressed."""
+    vulnerability = _pickle_vulnerability()
+    del vulnerability["extra"]["metavars"]
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testIsPickleSerializationAvoidPickle_whenMetavarNotString_returnsFalse() -> None:
+    """A malformed function metavariable is never suppressed."""
+    vulnerability = _pickle_vulnerability()
+    vulnerability["extra"]["metavars"]["$FUNC"] = {"abstract_content": 1}
+
+    assert utils.is_pickle_serialization_avoid_pickle(vulnerability) is False
+
+
+def testParseResults_whenPickleDump_suppressesFinding() -> None:
+    """The ticket's pickle.dump serialization finding is suppressed end to end."""
+    json_output = {
+        "path": "reporting_engine/copilot/agent/docs/indexer.py",
+        "results": [_pickle_vulnerability(lines=PICKLE_DUMP_FP_LINES)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenPickleLoad_keepsFinding() -> None:
+    """A pickle.load deserialization finding still yields the Avoid Pickle finding."""
+    json_output = {
+        "path": "reporting_engine/copilot/agent/docs/indexer.py",
+        "results": [_pickle_vulnerability("load", lines="pickle.load(f)")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Avoid Pickle"
+
+
+def testParseResults_whenOtherRuleUsesPickleDump_keepsFinding() -> None:
+    """The filter never suppresses a different check id."""
+    vulnerability = _pickle_vulnerability(
+        check_id="python.lang.security.deserialization.some-other-rule"
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Some Other Rule"
+
+
+_TEMPLATE_TRANSLATE_AS_NO_ESCAPE_CHECK_ID = (
+    "python.django.security.audit.xss."
+    "template-translate-as-no-escape.template-translate-as-no-escape"
+)
+TEMPLATE_TRANSLATE_FP_LINES = (
+    '                            <th>{% trans "Targets" %}</th>\n'
+    "                            <td>{% list_separator as sep %}"
+    "{{ scan.target.network_ptr.networks|join:sep }}</td>"
+)
+
+
+def _template_translate_as_no_escape_vulnerability(
+    lines: str = TEMPLATE_TRANSLATE_FP_LINES,
+    *,
+    trans_variable: str | None = "sep",
+    check_id: str = _TEMPLATE_TRANSLATE_AS_NO_ESCAPE_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a template-translate-as-no-escape finding with the `$TRANS` metavariable."""
+    metavars: dict[str, dict[str, str]] = {}
+    if trans_variable is not None:
+        metavars["$TRANS"] = {"abstract_content": trans_variable}
+    return {
+        "check_id": check_id,
+        "start": {"line": 73, "col": 33},
+        "end": {"line": 74, "col": 107},
+        "path": (
+            "reporting_engine/user_portal/templates/user_portal/"
+            "application_info_card.html"
+        ),
+        "extra": {
+            "lines": lines,
+            "message": (
+                "Translated strings will not be escaped when rendered in a "
+                "template. This leads to a vulnerability where translators could "
+                "include malicious script tags in their translations. Consider "
+                "using `force_escape` to explicitly escape a translated text."
+            ),
+            "metavars": metavars,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "INFO",
+        },
+    }
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenTicketCrossTagMatch_returnsTrue() -> (
+    None
+):
+    """The inline trans tag bound to another tag's `as sep` is suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability()
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is True
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenInlineTranslateTag_returnsTrue() -> (
+    None
+):
+    """The same cross-tag binding with `translate` is also suppressed."""
+    lines = (
+        '                            <th>{% translate "Targets" %}</th>\n'
+        "                            <td>{% list_separator as sep %}"
+        "{{ scan.target.network_ptr.networks|join:sep }}</td>"
+    )
+    vulnerability = _template_translate_as_no_escape_vulnerability(lines)
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("lines", "variable"),
+    [
+        ('{% trans "Hello world" as title %}\n<p>{{ title }}</p>', "title"),
+        (
+            '{% translate "Hello world" as the_title %}\n<h1>{{ the_title }}</h1>',
+            "the_title",
+        ),
+        (
+            '{% translate "Hello world" context "greeting" as title %}\n{{ title }}',
+            "title",
+        ),
+        ('{% trans "100% done" as title %}\n{{ title }}', "title"),
+    ],
+)
+def testIsNonTranslationVariableTemplateTranslate_whenVariableAssignedByTranslationTag_returnsFalse(
+    lines: str,
+    variable: str,
+) -> None:
+    """Genuine `trans`/`translate ... as var` findings stay reportable."""
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        lines, trans_variable=variable
+    )
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenVariableHasWhitespace_returnsFalse() -> (
+    None
+):
+    """Whitespace around the captured $TRANS is normalized before membership."""
+    lines = '{% trans "Hello world" as title %}\n<p>{{ title }}</p>'
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        lines, trans_variable=" title "
+    )
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenAsOnlyInsideString_returnsTrue() -> (
+    None
+):
+    """An `as` inside the translation string is not an assignment."""
+    lines = (
+        '{% trans "log in as sep" %}\n'
+        "{% list_separator as sep %}\n"
+        "{{ scan.target.network_ptr.networks|join:sep }}"
+    )
+    vulnerability = _template_translate_as_no_escape_vulnerability(lines)
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is True
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenOtherRule_returnsFalse() -> None:
+    """Other template rules are never suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        check_id="python.django.security.audit.xss.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenMetavarsMissing_returnsFalse() -> (
+    None
+):
+    """A finding without `$TRANS` is never suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability(trans_variable=None)
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenLinesMissing_returnsFalse() -> (
+    None
+):
+    """A finding without matched lines is never suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability()
+    del vulnerability["extra"]["lines"]
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenTranslatedLiteralCrossTagBound_suppressesFinding() -> None:
+    """The exact application_info_card.html false positive is not reported."""
+    json_output = {
+        "path": (
+            "reporting_engine/user_portal/templates/user_portal/"
+            "application_info_card.html"
+        ),
+        "results": [_template_translate_as_no_escape_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenTranslationVariableRenderedWithoutForceEscape_keepsFinding() -> (
+    None
+):
+    """A genuine `trans ... as var` finding still yields the vulnerability."""
+    lines = '{% trans "Hello world" as title %}\n<p>{{ title }}</p>'
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        lines, trans_variable="title"
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Template Translate As No Escape"
+
+
+_REACT_DANGEROUSLY_SET_INNER_HTML_CHECK_ID = (
+    "typescript.react.security.audit.react-dangerouslysetinnerhtml."
+    "react-dangerouslysetinnerhtml"
+)
+REACT_DANGEROUSLY_SET_INNER_HTML_FP_LINES = (
+    "        <span dangerouslySetInnerHTML={{ __html: sanitizedCellValue }} />"
+)
+
+
+def _react_dangerously_set_inner_html_vulnerability(
+    lines: str = REACT_DANGEROUSLY_SET_INNER_HTML_FP_LINES,
+    *,
+    expression: str = "sanitizedCellValue",
+    check_id: str = _REACT_DANGEROUSLY_SET_INNER_HTML_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a React dangerouslySetInnerHTML finding matching ``expression``."""
+    start_col = lines.index(expression) + 1
+    end_col = start_col + len(expression)
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": start_col},
+        "end": {"line": 1, "col": end_col},
+        "path": (
+            "wazuh-dashboard/src/plugins/agent_traces/public/components/"
+            "data_table/table_cell/non_filterable_table_cell.tsx"
+        ),
+        "extra": {
+            "lines": lines,
+            "message": (
+                "Detection of dangerouslySetInnerHTML from non-constant definition. "
+                "This can inadvertently expose users to cross-site scripting (XSS)."
+            ),
+            "metadata": {
+                "technology": ["typescript", "react"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenTicketSnippet_returnsTrue() -> (
+    None
+):
+    """The table cell binding a sanitized prop is the ticket's false positive."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability()
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "sanitizedCellValue",
+        "sanitizedContent",
+        "sanitizedHtml",
+        "sanitisedValue",
+    ],
+)
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenSanitizedIdentifier_returnsTrue(
+    expression: str,
+) -> None:
+    """A bare identifier explicitly named as sanitized is suppressed."""
+    lines = f"<span dangerouslySetInnerHTML={{{{ __html: {expression} }}}} />"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression=expression
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability) is True
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenShortCheckId_returnsTrue() -> (
+    None
+):
+    """The local opengrep output uses the bare rule id."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        check_id="react-dangerouslysetinnerhtml"
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "cellValue",
+        "value as string",
+        "output",
+        "setting.description || ''",
+        "props.sanitizedCellValue",
+        "sanitizedCellValue + rawHtml",
+        "sanitizedCellValue()",
+        "sanitizeCellValue(raw)",
+        "sanitized",
+        "_sanitizedCellValue",
+    ],
+)
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenRawOrCompoundExpression_returnsFalse(
+    expression: str,
+) -> None:
+    """Raw bindings, property accesses, calls and expressions stay reportable."""
+    lines = f"<span dangerouslySetInnerHTML={{{{ __html: {expression} }}}} />"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression=expression
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenRawBindingWithSanitizedComment_returnsFalse() -> (
+    None
+):
+    """Only the matched __html expression counts, not another token on the line."""
+    lines = "dangerouslySetInnerHTML={{ __html: rawValue /* sanitizedCellValue */ }}"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression="rawValue"
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the react-dangerouslysetinnerhtml rule is suppressed."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        check_id="typescript.react.security.audit.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenExtraMissing_returnsFalse() -> (
+    None
+):
+    """A finding without extra lines is never suppressed."""
+    vulnerability: dict[str, Any] = {
+        "check_id": _REACT_DANGEROUSLY_SET_INNER_HTML_CHECK_ID
+    }
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenLinesMissing_returnsFalse() -> (
+    None
+):
+    """Missing lines cannot establish the matched identifier."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability()
+    del vulnerability["extra"]["lines"]
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenBoundsMissing_returnsFalse() -> (
+    None
+):
+    """Ambiguous match bounds are retained conservatively."""
+    for key in ("start", "end"):
+        vulnerability = _react_dangerously_set_inner_html_vulnerability()
+        vulnerability.pop(key)
+        assert (
+            utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+            is False
+        )
+
+
+def testIsSanitizedValueReactDangerouslySetInnerHtml_whenMultiline_returnsFalse() -> (
+    None
+):
+    """A multi-line binding is not matched by the single-line source helper."""
+    lines = "<span\n  dangerouslySetInnerHTML={{ __html: sanitizedCellValue }}\n/>"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(lines)
+
+    assert (
+        utils.is_sanitized_value_react_dangerously_set_inner_html(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenSanitizedValueReactDangerouslySetInnerHtml_suppressesFinding() -> (
+    None
+):
+    """The exact ticket finding is not reported."""
+    json_output = {"results": [_react_dangerously_set_inner_html_vulnerability()]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenSanitizedContentReactDangerouslySetInnerHtml_suppressesFinding() -> (
+    None
+):
+    """The sibling sanitizedContent binding is suppressed too."""
+    lines = "        dangerouslySetInnerHTML={{ __html: sanitizedContent }}"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression="sanitizedContent"
+    )
+    json_output = {"results": [vulnerability]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenRawReactDangerouslySetInnerHtml_keepsFinding() -> None:
+    """A raw parameter binding still yields the React finding."""
+    lines = "<span dangerouslySetInnerHTML={{ __html: cellValue }} />"
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        lines, expression="cellValue"
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "React Dangerouslysetinnerhtml"
+
+
+def testParseResults_whenOtherRuleWithSanitizedValue_keepsFinding() -> None:
+    """The filter never suppresses a different check id."""
+    vulnerability = _react_dangerously_set_inner_html_vulnerability(
+        check_id="typescript.react.security.audit.some-other-rule.some-other-rule"
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Some Other Rule"
+
+
 MISSING_INTEGRITY_CHECK_ID = "html.security.audit.missing-integrity.missing-integrity"
 CANONICAL_LINK_TAG = '<link rel="canonical" href="https://al-farooq.com/app">'
 
