@@ -167,6 +167,17 @@ _NASHORN_ENGINE_RESOURCE_PATH_PATTERN = re.compile(
 _WEAK_RSA_RULE = "use-of-weak-rsa-key"
 _FIREBASE_IID_SDK_PATH_PATTERN = re.compile(r"(?:^|/)com/google/firebase/iid/")
 
+# Google Play Services (GMS) is bundled as third-party library code inside apps
+# under `com/google/android/gms/`. Its internal classes deserialize Base64-encoded
+# maps with `new ObjectInputStream(...)` for their own state; the upstream
+# object-deserialization rule flags every ObjectInputStream construction without
+# a provenance check, so this library-internal deserialization is reported as if
+# application code deserialized untrusted input. Only that rule is suppressed
+# inside the GMS package path; application deserialization and every other rule
+# stay reportable.
+_OBJECT_DESERIALIZATION_RULE = "object-deserialization"
+_GOOGLE_PLAY_SERVICES_PATH_PATTERN = re.compile(r"(?:^|/)com/google/android/gms/")
+
 # The upstream insecure-file-permissions rule flags any group/other execute
 # bit, including the conventional 0755 of an executable script or shim. Its
 # suggested 0644 mode is equally world-readable, so for a file meant to be
@@ -820,6 +831,27 @@ def is_nashorn_engine_resource_eval_detected(
     return _NASHORN_ENGINE_RESOURCE_PATH_PATTERN.search(path) is not None
 
 
+def is_google_play_services_object_deserialization(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress an object-deserialization finding inside bundled Google Play Services.
+
+    The upstream rule flags every ``new ObjectInputStream(...)`` call without
+    requiring an untrusted input source. Google Play Services ships its own
+    bundled classes under ``com/google/android/gms/`` that deserialize internal
+    Base64-encoded data structures; that is vendor library code, not application
+    logic. Only the object-deserialization rule is suppressed inside the GMS
+    package path; application deserialization and every other rule stay
+    reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _OBJECT_DESERIALIZATION_RULE
+    ):
+        return False
+    return _GOOGLE_PLAY_SERVICES_PATH_PATTERN.search(path) is not None
+
+
 def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
     """Suppress a weak-rsa finding inside the bundled Firebase IID SDK.
 
@@ -1008,6 +1040,10 @@ def parse_results(
     for vulnerability in vulnerabilities:
         vulnerability_path = path or vulnerability.get("path")
         if is_nashorn_engine_resource_eval_detected(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_google_play_services_object_deserialization(
             vulnerability, vulnerability_path or ""
         ):
             continue
