@@ -2836,6 +2836,278 @@ def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
     assert findings[0].entry.title == "Incomplete Sanitization"
 
 
+_NON_LITERAL_REGEXP_CHECK_ID = (
+    "javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp"
+)
+NON_LITERAL_REGEXP_FP_LINES = (
+    "    citationPattern = new RegExp(\n"
+    "                `(^|[^A-Za-z0-9_])(id${escapedId})(?=$|[^A-Za-z0-9_])`,\n"
+    "                'g'\n"
+    "            );"
+)
+
+
+def _non_literal_regexp_vulnerability(
+    lines: str = NON_LITERAL_REGEXP_FP_LINES,
+    *,
+    tainted_arg: str | None = "docs",
+    check_id: str = _NON_LITERAL_REGEXP_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a semgrep detect-non-literal-regexp finding for the given sink."""
+    split_lines = lines.splitlines()
+    first_line = split_lines[0] if split_lines else ""
+    caller = "new RegExp(" if "new RegExp(" in first_line else "RegExp("
+    start_col = first_line.find(caller) + 1 if caller in first_line else 1
+    if len(split_lines) == 1:
+        end_col = len(first_line.encode("utf-8")) + 1
+    else:
+        end_col = len(split_lines[-1].encode("utf-8"))
+    metavars: dict[str, dict[str, str]] = {}
+    if tainted_arg is not None:
+        metavars["$ARG"] = {"abstract_content": tainted_arg}
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": start_col},
+        "end": {"line": len(split_lines), "col": end_col},
+        "path": "assets/public/app/js/components/ai/utils.js",
+        "extra": {
+            "message": (
+                "RegExp() called with a `docs` function argument, this might "
+                "allow an attacker to cause a Regular Expression Denial-of-Service."
+            ),
+            "lines": lines,
+            "metavars": metavars,
+            "metadata": {"technology": ["javascript"], "impact": "MEDIUM"},
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenTicketPattern_returnsTrue() -> (
+    None
+):
+    """The ticket's escaped-identifier template pattern is quantifier-free."""
+    vulnerability = _non_literal_regexp_vulnerability()
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenSanitizedIdentifier_returnsTrue() -> (
+    None
+):
+    """Another explicitly escaped/sanitized identifier interpolation is suppressed."""
+    lines = "citationPattern = new RegExp(`(^|x)(id${sanitizedId})(?=x|y)`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenConcatenatedParameter_returnsFalse() -> (
+    None
+):
+    """The rule's concatenated raw parameter case is a real candidate and stays."""
+    lines = 'const reg = new RegExp("\\\\w+" + name);'
+    vulnerability = _non_literal_regexp_vulnerability(lines, tainted_arg="name")
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenUnescapedIdentifier_returnsFalse() -> (
+    None
+):
+    """An identifier not named as escaped stays reportable."""
+    lines = "citationPattern = new RegExp(`(^|x)(id${name})(?=x|y)`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenTaintedParameterDirectlyInterpolated_returnsFalse() -> (
+    None
+):
+    """An escaped-looking function parameter used directly was never transformed."""
+    lines = "citationPattern = new RegExp(`(^|x)(id${escapedId})(?=x|y)`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines, tainted_arg="escapedId")
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "`(id${escapedId})+$`",
+        "`(id${escapedId})*$`",
+        "`(id${escapedId})?$`",
+        "`(id${escapedId}){2,}$`",
+        "`(a+)+${escapedId}$`",
+        "`(a\\+)\\+${escapedId}$`",
+        "`(a\\x2b)${escapedId}$`",
+        "`(a\\u002b)${escapedId}$`",
+    ],
+)
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenQuantifier_returnsFalse(
+    pattern: str,
+) -> None:
+    """Any static quantifier can make the built regex backtrack and stays reported."""
+    lines = f"citationPattern = new RegExp({pattern}, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenBackslashEscapedPlus_returnsTrue() -> (
+    None
+):
+    """An escaped backslash keeps a JS regex `+` escaped and linear."""
+    lines = "citationPattern = new RegExp(`(a\\\\+)(id${escapedId})$`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenComplexInterpolation_returnsFalse() -> (
+    None
+):
+    """A computed interpolation is not a known escaped identifier."""
+    lines = "citationPattern = new RegExp(`(id${escapeRegExp(docs)})`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenMetavarMissing_returnsFalse() -> (
+    None
+):
+    """Without the tainted argument metavar, direct interpolation cannot be ruled out."""
+    vulnerability = _non_literal_regexp_vulnerability(tainted_arg=None)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the detect-non-literal-regexp rule is suppressed."""
+    vulnerability = _non_literal_regexp_vulnerability(
+        check_id="javascript.lang.security.audit.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenNoExtra_returnsFalse() -> (
+    None
+):
+    """A finding without extra lines is never suppressed."""
+    vulnerability = {"check_id": _NON_LITERAL_REGEXP_CHECK_ID}
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenMatchHasNoEnd_returnsFalse() -> (
+    None
+):
+    """Missing match bounds cannot establish which call is the finding."""
+    vulnerability = _non_literal_regexp_vulnerability()
+    vulnerability.pop("end")
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenEscapedTemplateRegexp_suppressesFinding() -> None:
+    """The ticket's false positive is not reported end to end."""
+    json_output = {
+        "path": "assets/public/app/js/components/ai/utils.js",
+        "results": [_non_literal_regexp_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenGenuineNonLiteralRegexp_keepsFinding() -> None:
+    """A concatenated raw parameter still yields the finding."""
+    lines = 'const reg = new RegExp("\\\\w+" + name);'
+    json_output = {
+        "path": "app.js",
+        "results": [_non_literal_regexp_vulnerability(lines, tainted_arg="name")],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
+def testParseResults_whenQuantifierTemplateRegexp_keepsFinding() -> None:
+    """A template pattern carrying a quantifier still yields the finding."""
+    lines = "citationPattern = new RegExp(`(id${escapedId})+$`, 'g');"
+    json_output = {
+        "path": "app.js",
+        "results": [_non_literal_regexp_vulnerability(lines)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
+def testParseResults_whenMinifiedLineHasUnrelatedSafeTemplateRegexp_keepsFinding() -> (
+    None
+):
+    """The exact sink span must be the safe template call, not another call on the line."""
+    lines = (
+        "const ok = new RegExp(`(id${escapedId})`, 'g'); "
+        'const bad = new RegExp("\\\\w+" + name);'
+    )
+    vulnerability = _non_literal_regexp_vulnerability(lines, tainted_arg="name")
+    bad_start = lines.index('new RegExp("')
+    bad_end = lines.index(";", bad_start)
+    vulnerability["start"] = {"line": 1, "col": bad_start + 1}
+    vulnerability["end"] = {"line": 1, "col": bad_end + 1}
+
+    result = list(utils.parse_results({"path": "app.js", "results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
 _INSECURE_WEBSOCKET_CHECK_ID = (
     "javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket"
 )
@@ -2899,6 +3171,14 @@ def testIsProseMentionInsecureWebsocket_whenMatchHasNoEnd_returnsFalse() -> None
     """Missing match bounds cannot establish that the mention is whitespace-bounded."""
     vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
     vulnerability.pop("end")
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenStartIsNone_returnsFalse() -> None:
+    """A non-dict start bound keeps the finding without raising."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+    vulnerability["start"] = None
 
     assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
 
