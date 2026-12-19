@@ -216,6 +216,53 @@ _PERCENT_NUMERIC_CONTEXT_PATTERN = re.compile(
     r"""(?:(?<![\w$./:])[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*|[)\]])\s*/\s*100(?![\d./]))"""
 )
 
+# The upstream detect-non-literal-regexp rule is a taint rule flagging ANY
+# RegExp() call whose pattern derives from a function parameter, with no check
+# that the resulting pattern can backtrack catastrophically. A template literal
+# with no regex quantifiers in its static parts and an already-escaped
+# identifier interpolation is linear in the input, so the ReDoS claim does not
+# hold. Any quantifier, quantifier-looking repetition, unescaped reference,
+# direct interpolation of the tainted parameter, or other rule stays reportable.
+_NON_LITERAL_REGEXP_RULE = "detect-non-literal-regexp"
+_REGEXP_TEMPLATE_LITERAL_PATTERN = re.compile(
+    r"^\s*(?:new\s+)?RegExp\s*\(\s*`((?:[^`\\]|\\.)*)`"
+)
+_ESCAPED_REGEXP_IDENTIFIER_PATTERN = re.compile(
+    r"^(?:escaped|sanitized)[A-Za-z0-9_$]+$", re.IGNORECASE
+)
+_JS_SIMPLE_TEMPLATE_ESCAPES = {
+    "0": "\0",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "`": "`",
+    "$": "$",
+}
+_JS_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+# The upstream regex rule `detect-insecure-websocket` matches every `ws://`
+# token, including a scheme mentioned as a word inside human-readable
+# documentation prose (for example a translated scan-category description
+# saying that unencrypted `ws://` connections are not used). A real WebSocket
+# URL always has an authority (or the closing quote of a scheme literal)
+# immediately after `://`, so a `ws://` bounded by whitespace on both sides is
+# a standalone token in prose, not an endpoint. Only that rule and only such
+# a whitespace-bounded match are suppressed; real endpoint literals and every
+# other rule stay reportable.
+_DETECT_INSECURE_WEBSOCKET_RULE = "detect-insecure-websocket"
+
+# The upstream avoid-pickle rule matches any `pickle.$FUNC(...)` or
+# `_pickle.$FUNC(...)` call, including serialization with `dump`/`dumps`. The
+# code-execution risk the rule describes is in deserializing untrusted data
+# (`load`, `loads`, `Unpickler`), not in serializing trusted local data. Only
+# the avoid-pickle rule and the serialization functions are suppressed.
+_PICKLE_SERIALIZATION_RULE = "avoid-pickle"
+_PICKLE_SERIALIZATION_FUNCTIONS = frozenset({"dump", "dumps"})
+
 # The upstream template-translate-as-no-escape rule targets a translation
 # captured with `{% trans ... as $TRANS %}` / `{% translate ... as $TRANS %}`
 # and later rendered as `{{ $TRANS }}`. Its generic pattern uses `...`
@@ -339,26 +386,63 @@ class Vulnerability:
     vulnerability_location: vulnerability_mixin.VulnerabilityLocation | None = None
 
 
-def _matched_source(vulnerability: dict[str, Any]) -> str | None:
-    """Read the single-line sink span; ambiguous or missing bounds stay reportable."""
-    lines = vulnerability.get("extra", {}).get("lines")
-    start = vulnerability.get("start", {})
-    end = vulnerability.get("end", {})
+def _matched_source(
+    vulnerability: dict[str, Any], *, allow_multiline: bool = False
+) -> str | None:
+    """Read the exact UTF-8 byte span matched by the finding.
+
+    Only a single-line span is accepted unless ``allow_multiline`` is set;
+    ambiguous, malformed or missing bounds return None so findings stay
+    reportable.
+    """
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return None
+    lines = extra.get("lines")
+    start = vulnerability.get("start")
+    end = vulnerability.get("end")
     if (
         not isinstance(lines, str)
-        or len(lines.splitlines()) != 1
+        or not isinstance(start, dict)
+        or not isinstance(end, dict)
         or not isinstance(start.get("line"), int)
-        or start["line"] < 1
-        or start["line"] != end.get("line")
         or not isinstance(start.get("col"), int)
+        or not isinstance(end.get("line"), int)
         or not isinstance(end.get("col"), int)
     ):
         return None
-    source = lines.encode("utf-8")
-    if not 1 <= start["col"] < end["col"] <= len(source) + 1:
+    start_line = start["line"]
+    start_col = start["col"]
+    end_line = end["line"]
+    end_col = end["col"]
+    if start_line < 1 or end_line < start_line or start_col < 1 or end_col < 1:
         return None
+    if allow_multiline is False and end_line != start_line:
+        return None
+    source_lines = lines.splitlines(keepends=True)
+    line_count = end_line - start_line + 1
+    if len(source_lines) != line_count:
+        return None
+    encoded_lines = [line.encode("utf-8") for line in source_lines]
+    if line_count == 1:
+        if end_col <= start_col:
+            return None
+        source_line = encoded_lines[0]
+        if end_col > len(source_line) + 1:
+            return None
+        span = source_line[start_col - 1 : end_col - 1]
+    else:
+        first_line = encoded_lines[0]
+        last_line = encoded_lines[-1]
+        if start_col > len(first_line) + 1 or end_col > len(last_line) + 1:
+            return None
+        span = (
+            first_line[start_col - 1 :]
+            + b"".join(encoded_lines[1:-1])
+            + last_line[: end_col - 1]
+        )
     try:
-        return source[start["col"] - 1 : end["col"] - 1].decode("utf-8")
+        return span.decode("utf-8")
     except UnicodeDecodeError:
         return None
 
@@ -956,6 +1040,231 @@ def is_percent_formatting_incomplete_sanitization(
     return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
 
 
+def _decode_template_literal_escape(
+    template: str, index: int
+) -> tuple[str, int] | None:
+    """Decode the JS template-literal escape starting at ``template[index]``."""
+    if index + 1 >= len(template):
+        return None
+    escaped = template[index + 1]
+    if escaped in ("\n", "\r", "\u2028", "\u2029"):
+        next_index = index + 2
+        if (
+            escaped == "\r"
+            and next_index < len(template)
+            and template[next_index] == "\n"
+        ):
+            next_index += 1
+        return "", next_index
+    simple = _JS_SIMPLE_TEMPLATE_ESCAPES.get(escaped)
+    if simple is not None:
+        return simple, index + 2
+    if escaped == "x":
+        digits = template[index + 2 : index + 4]
+        if len(digits) == 2 and all(char in _JS_HEX_DIGITS for char in digits):
+            return chr(int(digits, 16)), index + 4
+    if escaped == "u":
+        if index + 2 < len(template) and template[index + 2] == "{":
+            closing = template.find("}", index + 3)
+            if closing != -1:
+                digits = template[index + 3 : closing]
+                if (
+                    0 < len(digits) <= 6
+                    and all(char in _JS_HEX_DIGITS for char in digits)
+                    and int(digits, 16) <= 0x10FFFF
+                ):
+                    return chr(int(digits, 16)), closing + 1
+        else:
+            digits = template[index + 2 : index + 6]
+            if len(digits) == 4 and all(char in _JS_HEX_DIGITS for char in digits):
+                return chr(int(digits, 16)), index + 6
+    # Every other escaped character is a NonEscapeCharacter: the backslash is
+    # dropped and the character itself is kept, matching JS template evaluation.
+    return escaped, index + 2
+
+
+def _split_regexp_template_literal(template: str) -> tuple[str, list[str]] | None:
+    """Decode a JS template literal into its static text and expressions.
+
+    Interpolations are replaced with ``a`` in the static text so adjacency with
+    static regex tokens is preserved. Returns None for malformed interpolations
+    or escapes.
+    """
+    static_parts: list[str] = []
+    placeholders: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(template):
+        char = template[index]
+        if char == "\\":
+            decoded = _decode_template_literal_escape(template, index)
+            if decoded is None:
+                return None
+            text, index = decoded
+            current.append(text)
+            continue
+        if char == "$" and index + 1 < len(template) and template[index + 1] == "{":
+            closing = template.find("}", index + 2)
+            if closing == -1 or "{" in template[index + 2 : closing]:
+                return None
+            placeholders.append(template[index + 2 : closing])
+            static_parts.append("".join(current))
+            static_parts.append("a")
+            current = []
+            index = closing + 1
+            continue
+        current.append(char)
+        index += 1
+    static_parts.append("".join(current))
+    return "".join(static_parts), placeholders
+
+
+def _regex_static_template_has_quantifier(pattern: str) -> bool:
+    """Return True when a static regex fragment carries a quantifier or repetition."""
+    in_character_class = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+            continue
+        if in_character_class is True:
+            if char == "]":
+                in_character_class = False
+            index += 1
+            continue
+        if char == "[":
+            in_character_class = True
+        elif char in ("*", "+", "{") or (
+            char == "?" and (index == 0 or pattern[index - 1] != "(")
+        ):
+            return True
+        index += 1
+    return in_character_class
+
+
+def is_escaped_template_literal_detect_non_literal_regexp(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a detect-non-literal-regexp finding for a safe template literal.
+
+    The upstream taint rule flags every RegExp() call whose pattern derives from
+    a function parameter, without checking whether the built pattern can
+    backtrack catastrophically. Suppress only when the matched call takes a
+    template literal whose static parts contain no regex quantifiers or
+    repetition, and whose interpolations are already-escaped identifiers (not the
+    tainted parameter itself). Quantifiers, complex interpolations, unescaped
+    identifiers, concatenation and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _NON_LITERAL_REGEXP_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    arg_metavar = metavars.get("$ARG")
+    if not isinstance(arg_metavar, dict):
+        return False
+    tainted_argument = arg_metavar.get("abstract_content")
+    if not isinstance(tainted_argument, str) or tainted_argument.strip() == "":
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    template_match = _REGEXP_TEMPLATE_LITERAL_PATTERN.match(source)
+    if template_match is None:
+        return False
+    template = template_match.group(1)
+    parsed_template = _split_regexp_template_literal(template)
+    if parsed_template is None:
+        return False
+    static_template, placeholders = parsed_template
+    if len(placeholders) == 0:
+        return False
+    tainted_identifier = tainted_argument.strip()
+    for placeholder in placeholders:
+        identifier = placeholder.strip()
+        if identifier == tainted_identifier:
+            return False
+        if _ESCAPED_REGEXP_IDENTIFIER_PATTERN.fullmatch(identifier) is None:
+            return False
+    return _regex_static_template_has_quantifier(static_template) is False
+
+
+def is_prose_mention_insecure_websocket(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a whitespace-bounded `ws://` mention inside documentation prose.
+
+    The upstream regex rule matches every `ws://` token, including a scheme
+    mentioned as a word in a natural-language description string. A real
+    WebSocket URL always has an authority (or the closing quote of a scheme
+    literal) immediately after `://`; only a standalone token bounded by
+    whitespace on both sides is prose. Only the detect-insecure-websocket rule
+    is suppressed, and real endpoint literals and other rules stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _DETECT_INSECURE_WEBSOCKET_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str):
+        return False
+    start = vulnerability.get("start")
+    end = vulnerability.get("end")
+    if not isinstance(start, dict) or not isinstance(end, dict):
+        return False
+    if _matched_source(vulnerability) != "ws://":
+        return False
+    start_col = start["col"]
+    end_col = end["col"]
+    encoded = lines.encode("utf-8")
+    before_index = start_col - 2
+    after_index = end_col - 1
+    if before_index < 0 or after_index >= len(encoded):
+        return False
+    before = encoded[before_index : before_index + 1]
+    after = encoded[after_index : after_index + 1]
+    return before in (b" ", b"\t") and after in (b" ", b"\t")
+
+
+def is_pickle_serialization_avoid_pickle(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an avoid-pickle finding for a serialization-only pickle call.
+
+    The upstream rule matches any ``pickle.$FUNC(...)`` / ``_pickle.$FUNC(...)``
+    call, including serialization through ``dump`` and ``dumps``. The
+    code-execution risk the rule describes is in deserializing untrusted data
+    (``load``, ``loads``, ``Unpickler``), not in serializing trusted local data.
+    Only the ``avoid-pickle`` rule and the ``dump``/``dumps`` functions are
+    suppressed; deserialization and every other function stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _PICKLE_SERIALIZATION_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    function = metavars.get("$FUNC")
+    if not isinstance(function, dict):
+        return False
+    name = function.get("abstract_content")
+    return isinstance(name, str) and name in _PICKLE_SERIALIZATION_FUNCTIONS
+
+
 def _translation_as_variables(lines: str) -> set[str]:
     variables: set[str] = set()
     for tag in _DJANGO_TAG_PATTERN.finditer(lines):
@@ -1005,7 +1314,7 @@ def is_non_translation_variable_template_translate_as_no_escape(
     trans_variable = trans_metavar.get("abstract_content")
     if not isinstance(trans_variable, str) or trans_variable.strip() == "":
         return False
-    return trans_variable not in _translation_as_variables(lines)
+    return trans_variable.strip() not in _translation_as_variables(lines)
 
 
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
@@ -1085,6 +1394,12 @@ def parse_results(
         if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
             continue
         if is_percent_formatting_incomplete_sanitization(vulnerability):
+            continue
+        if is_prose_mention_insecure_websocket(vulnerability):
+            continue
+        if is_escaped_template_literal_detect_non_literal_regexp(vulnerability):
+            continue
+        if is_pickle_serialization_avoid_pickle(vulnerability):
             continue
         if is_non_translation_variable_template_translate_as_no_escape(vulnerability):
             continue
