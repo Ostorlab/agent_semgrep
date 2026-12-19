@@ -255,6 +255,14 @@ _JS_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 # other rule stay reportable.
 _DETECT_INSECURE_WEBSOCKET_RULE = "detect-insecure-websocket"
 
+# The upstream avoid-pickle rule matches any `pickle.$FUNC(...)` or
+# `_pickle.$FUNC(...)` call, including serialization with `dump`/`dumps`. The
+# code-execution risk the rule describes is in deserializing untrusted data
+# (`load`, `loads`, `Unpickler`), not in serializing trusted local data. Only
+# the avoid-pickle rule and the serialization functions are suppressed.
+_PICKLE_SERIALIZATION_RULE = "avoid-pickle"
+_PICKLE_SERIALIZATION_FUNCTIONS = frozenset({"dump", "dumps"})
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1210,6 +1218,36 @@ def is_prose_mention_insecure_websocket(vulnerability: dict[str, Any]) -> bool:
     return before in (b" ", b"\t") and after in (b" ", b"\t")
 
 
+def is_pickle_serialization_avoid_pickle(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an avoid-pickle finding for a serialization-only pickle call.
+
+    The upstream rule matches any ``pickle.$FUNC(...)`` / ``_pickle.$FUNC(...)``
+    call, including serialization through ``dump`` and ``dumps``. The
+    code-execution risk the rule describes is in deserializing untrusted data
+    (``load``, ``loads``, ``Unpickler``), not in serializing trusted local data.
+    Only the ``avoid-pickle`` rule and the ``dump``/``dumps`` functions are
+    suppressed; deserialization and every other function stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _PICKLE_SERIALIZATION_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    function = metavars.get("$FUNC")
+    if not isinstance(function, dict):
+        return False
+    name = function.get("abstract_content")
+    return isinstance(name, str) and name in _PICKLE_SERIALIZATION_FUNCTIONS
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1291,6 +1329,8 @@ def parse_results(
         if is_prose_mention_insecure_websocket(vulnerability):
             continue
         if is_escaped_template_literal_detect_non_literal_regexp(vulnerability):
+            continue
+        if is_pickle_serialization_avoid_pickle(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
