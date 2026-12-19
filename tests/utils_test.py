@@ -3106,3 +3106,128 @@ def testParseResults_whenMinifiedLineHasUnrelatedSafeTemplateRegexp_keepsFinding
 
     assert len(result) == 1
     assert result[0].entry.title == "Detect Non Literal Regexp"
+
+
+_INSECURE_WEBSOCKET_CHECK_ID = (
+    "javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket"
+)
+INSECURE_WEBSOCKET_PROSE_LINE = '        " no se usan conexiones ws:// sin cifrar."'
+
+
+def _insecure_websocket_vulnerability(
+    lines: str,
+    *,
+    check_id: str = _INSECURE_WEBSOCKET_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a detect-insecure-websocket finding with exact match bounds."""
+    start_index = lines.rfind("ws://")
+    start_col = len(lines[:start_index].encode("utf-8")) + 1
+    end_col = start_col + len(b"ws://")
+    return {
+        "check_id": check_id,
+        "start": {"line": 1, "col": start_col},
+        "end": {"line": 1, "col": end_col},
+        "path": (
+            "reporting_engine/reporting_engine/scan_categories/categories/es/"
+            "owasp_asvs_5_0.py"
+        ),
+        "extra": {
+            "lines": lines,
+            "message": "Insecure WebSocket Detected. WebSocket Secure (wss) "
+            "should be used for all WebSocket connections.",
+            "metadata": {"technology": ["regex"], "impact": "MEDIUM"},
+            "severity": "ERROR",
+        },
+    }
+
+
+def testIsProseMentionInsecureWebsocket_whenSentenceMentionsScheme_returnsTrue() -> (
+    None
+):
+    """A ws:// token bounded by spaces is documentation prose, not an endpoint."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is True
+
+
+def testIsProseMentionInsecureWebsocket_whenOtherRule_returnsFalse() -> None:
+    """Only the detect-insecure-websocket rule is suppressed."""
+    vulnerability = _insecure_websocket_vulnerability(
+        INSECURE_WEBSOCKET_PROSE_LINE,
+        check_id="javascript.lang.security.some-other-rule",
+    )
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenNoExtra_returnsFalse() -> None:
+    """A finding without extra lines is never suppressed."""
+    vulnerability = {"check_id": _INSECURE_WEBSOCKET_CHECK_ID}
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenMatchHasNoEnd_returnsFalse() -> None:
+    """Missing match bounds cannot establish that the mention is whitespace-bounded."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+    vulnerability.pop("end")
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+def testIsProseMentionInsecureWebsocket_whenStartIsNone_returnsFalse() -> None:
+    """A non-dict start bound keeps the finding without raising."""
+    vulnerability = _insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)
+    vulnerability["start"] = None
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'var scheme = "ws://";',
+        'uri = "ws://example.com/socket"',
+        'url = "ws://" + host',
+        'const socket = new WebSocket("ws://example.com")',
+        "ws://example.com/path",
+    ],
+)
+def testIsProseMentionInsecureWebsocket_whenRealEndpoint_returnsFalse(
+    lines: str,
+) -> None:
+    """Real endpoint literals and concatenations stay reportable."""
+    vulnerability = _insecure_websocket_vulnerability(lines)
+
+    assert utils.is_prose_mention_insecure_websocket(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'var scheme = "ws://";',
+        'uri = "ws://example.com/socket"',
+        'url = "ws://" + host',
+    ],
+)
+def testParseResults_whenRealInsecureWebsocket_keepsFinding(lines: str) -> None:
+    """Real ws:// usage still yields the Detect Insecure Websocket finding."""
+    result = list(
+        utils.parse_results({"results": [_insecure_websocket_vulnerability(lines)]})
+    )
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Insecure Websocket"
+
+
+def testParseResults_whenProseMentionsInsecureWebsocket_suppressesFinding() -> None:
+    """The ticket's documentation-prose false positive is not reported."""
+    json_output = {
+        "path": (
+            "reporting_engine/reporting_engine/scan_categories/categories/es/"
+            "owasp_asvs_5_0.py"
+        ),
+        "results": [_insecure_websocket_vulnerability(INSECURE_WEBSOCKET_PROSE_LINE)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
