@@ -280,6 +280,18 @@ _DJANGO_QUOTED_STRING_PATTERN = re.compile(
 _DJANGO_TRANSLATION_TAG_PATTERN = re.compile(r"\A[\s+-]*(?:trans|translate)\b")
 _DJANGO_AS_VARIABLE_PATTERN = re.compile(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)")
 
+# The upstream react-dangerouslysetinnerhtml taint rule treats every function
+# parameter as a source and flags any non-literal `__html` binding. A prop its
+# producer already sanitized is still a parameter, so a binding such as the
+# OpenSearch Dashboards table cells' `sanitizedCellValue` is reported as raw
+# user input. Only a bare identifier whose name explicitly declares it as
+# sanitized is suppressed; raw bindings, expressions and other rules stay
+# reportable.
+_REACT_DANGEROUSLY_SET_INNER_HTML_RULE = "react-dangerouslysetinnerhtml"
+_SANITIZED_HTML_IDENTIFIER_PATTERN = re.compile(
+    r"^(?:sanitized|sanitised)[A-Z][A-Za-z0-9_$]*$"
+)
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1317,6 +1329,33 @@ def is_non_translation_variable_template_translate_as_no_escape(
     return trans_variable.strip() not in _translation_as_variables(lines)
 
 
+def is_sanitized_value_react_dangerously_set_inner_html(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a dangerouslySetInnerHTML finding bound to an already-sanitized name.
+
+    The upstream react-dangerouslysetinnerhtml taint rule treats every function
+    parameter as a source and flags any non-literal ``__html`` binding. A prop
+    its producer already sanitized (for example the table cells'
+    ``sanitizedCellValue`` and ``sanitizedContent``) is still a parameter and
+    is reported as raw user input. Only the react-dangerouslysetinnerhtml rule,
+    and only when the matched ``__html`` expression is a bare identifier whose
+    name explicitly declares it as sanitized (``sanitized`` or ``sanitised``
+    followed by an uppercase segment), is suppressed. Raw bindings such as
+    ``value`` or ``output``, expressions, property accesses and other rules
+    stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _REACT_DANGEROUSLY_SET_INNER_HTML_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability)
+    if source is None:
+        return False
+    return _SANITIZED_HTML_IDENTIFIER_PATTERN.fullmatch(source) is not None
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1402,6 +1441,8 @@ def parse_results(
         if is_pickle_serialization_avoid_pickle(vulnerability):
             continue
         if is_non_translation_variable_template_translate_as_no_escape(vulnerability):
+            continue
+        if is_sanitized_value_react_dangerously_set_inner_html(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
