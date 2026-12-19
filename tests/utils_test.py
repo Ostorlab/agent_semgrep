@@ -2834,3 +2834,212 @@ def testParseResults_whenEscapingPercentReplace_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Incomplete Sanitization"
+
+
+# Google Play Services (GMS) is bundled as third-party library code inside apps
+# under `com/google/android/gms/`. Its internal classes deserialize Base64-encoded
+# maps with `new ObjectInputStream(...)` for their own state; the upstream
+# object-deserialization rule flags every ObjectInputStream construction without
+# a provenance check. Only that rule is suppressed inside the GMS package path;
+# application deserialization and every other rule stay reportable.
+OBJECT_DESERIALIZATION_LINES = (
+    "return (HashMap) new ObjectInputStream(new ByteArrayInputStream("
+    "Base64.decode(str.getBytes(), 0))).readObject();"
+)
+OBJECT_DESERIALIZATION_CHECK_ID = (
+    "java.lang.security.audit.object-deserialization.object-deserialization"
+)
+
+
+def _object_deserialization_vulnerability(
+    path: str,
+    *,
+    check_id: str = OBJECT_DESERIALIZATION_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a semgrep object-deserialization finding located at the given path."""
+    return {
+        "check_id": check_id,
+        "start": {"line": 24, "col": 17},
+        "end": {
+            "line": 24,
+            "col": 17 + len(OBJECT_DESERIALIZATION_LINES.encode("utf-8")),
+        },
+        "extra": {
+            "message": (
+                "Found object deserialization using ObjectInputStream. "
+                "Deserializing entire Java objects is dangerous because malicious "
+                "actors can create Java object streams with unintended consequences."
+            ),
+            "lines": OBJECT_DESERIALIZATION_LINES,
+            "metadata": {
+                "technology": ["java"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "fix": "",
+        },
+        "path": path,
+    }
+
+
+def testIsGooglePlayServicesObjectDeserialization_whenGmsPath_returnsTrue() -> None:
+    """A finding in the bundled Google Play Services package is the GMS shape."""
+    path = "com/google/android/gms/internal/AbstractC2138qc.java"
+    vulnerability = _object_deserialization_vulnerability(path)
+
+    assert (
+        utils.is_google_play_services_object_deserialization(vulnerability, path)
+        is True
+    )
+
+
+def testIsGooglePlayServicesObjectDeserialization_whenPrefixedGmsPath_returnsTrue() -> (
+    None
+):
+    """A checkout-prefixed Google Play Services path is still suppressed."""
+    path = "com/google/android/gms/internal/AbstractC2138qc.java"
+    vulnerability = _object_deserialization_vulnerability(path)
+
+    assert (
+        utils.is_google_play_services_object_deserialization(
+            vulnerability,
+            "/code/iRecorder-Video-Recorder_1.0.3_APKPure-sources/"
+            "com/google/android/gms/internal/AbstractC2138qc.java",
+        )
+        is True
+    )
+
+
+def testIsGooglePlayServicesObjectDeserialization_whenApplicationPath_returnsFalse() -> (
+    None
+):
+    """Application code outside the GMS package stays reportable."""
+    path = "src/com/example/Deserialize.java"
+    vulnerability = _object_deserialization_vulnerability(path)
+
+    assert (
+        utils.is_google_play_services_object_deserialization(vulnerability, path)
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/com/google/android/gmsfake/Deserialize.java",
+        "src/com/google/android/gms_extra/Deserialize.java",
+    ],
+)
+def testIsGooglePlayServicesObjectDeserialization_whenLookalikePath_returnsFalse(
+    path: str,
+) -> None:
+    """A directory merely sharing a prefix with the GMS package is not suppressed."""
+    vulnerability = _object_deserialization_vulnerability(path)
+
+    assert (
+        utils.is_google_play_services_object_deserialization(vulnerability, path)
+        is False
+    )
+
+
+def testIsGooglePlayServicesObjectDeserialization_whenOtherRuleAtGmsPath_returnsFalse() -> (
+    None
+):
+    """Only object-deserialization is suppressed inside the GMS package path."""
+    path = "com/google/android/gms/internal/AbstractC2138qc.java"
+    vulnerability = _object_deserialization_vulnerability(
+        path,
+        check_id="java.lang.security.audit.crypto.rsa-no-padding.rsa-no-padding",
+    )
+
+    assert (
+        utils.is_google_play_services_object_deserialization(vulnerability, path)
+        is False
+    )
+
+
+def testIsGooglePlayServicesObjectDeserialization_whenPathMissing_returnsFalse() -> (
+    None
+):
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _object_deserialization_vulnerability(
+        "com/google/android/gms/internal/AbstractC2138qc.java"
+    )
+
+    assert (
+        utils.is_google_play_services_object_deserialization(vulnerability, "") is False
+    )
+
+
+def testIsGooglePlayServicesObjectDeserialization_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    path = "com/google/android/gms/internal/AbstractC2138qc.java"
+    vulnerability = _object_deserialization_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_google_play_services_object_deserialization(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenGooglePlayServicesObjectDeserialization_suppressesFinding() -> (
+    None
+):
+    """The bundled GMS ObjectInputStream fixture is suppressed end to end."""
+    path = "com/google/android/gms/internal/AbstractC2138qc.java"
+    json_output = {
+        "results": [_object_deserialization_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenRepositoryArchiveGmsDeserialization_suppressesFinding() -> (
+    None
+):
+    """The repository-archive scan shape is suppressed end to end."""
+    path = (
+        "iRecorder-Video-Recorder_1.0.3_APKPure-sources/"
+        "com/google/android/gms/internal/AbstractC2138qc.java"
+    )
+    json_output = {
+        "results": [_object_deserialization_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenApplicationObjectDeserialization_keepsFinding() -> None:
+    """Application ObjectInputStream usage still yields the finding."""
+    path = "src/com/example/Deserialize.java"
+    json_output = {
+        "results": [_object_deserialization_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Object Deserialization"
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "java.lang.security.audit.crypto.rsa-no-padding.rsa-no-padding",
+        "java.lang.security.audit.crypto.blowfish-insufficient-key-size.blowfish-insufficient-key-size",
+        "java.lang.security.audit.weak-rsa.use-of-weak-rsa-key",
+        "unknown-object-deserialization-rule",
+        "",
+    ],
+)
+def testParseResults_whenGmsOtherRule_keepsFinding(check_id: str) -> None:
+    """Rules other than object-deserialization in the GMS path remain reportable."""
+    path = "com/google/android/gms/internal/AbstractC2138qc.java"
+    vulnerability = _object_deserialization_vulnerability(path, check_id=check_id)
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
