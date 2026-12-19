@@ -3390,3 +3390,207 @@ def testParseResults_whenOtherRuleUsesPickleDump_keepsFinding() -> None:
 
     assert len(result) == 1
     assert result[0].entry.title == "Some Other Rule"
+
+
+_TEMPLATE_TRANSLATE_AS_NO_ESCAPE_CHECK_ID = (
+    "python.django.security.audit.xss."
+    "template-translate-as-no-escape.template-translate-as-no-escape"
+)
+TEMPLATE_TRANSLATE_FP_LINES = (
+    '                            <th>{% trans "Targets" %}</th>\n'
+    "                            <td>{% list_separator as sep %}"
+    "{{ scan.target.network_ptr.networks|join:sep }}</td>"
+)
+
+
+def _template_translate_as_no_escape_vulnerability(
+    lines: str = TEMPLATE_TRANSLATE_FP_LINES,
+    *,
+    trans_variable: str | None = "sep",
+    check_id: str = _TEMPLATE_TRANSLATE_AS_NO_ESCAPE_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a template-translate-as-no-escape finding with the `$TRANS` metavariable."""
+    metavars: dict[str, dict[str, str]] = {}
+    if trans_variable is not None:
+        metavars["$TRANS"] = {"abstract_content": trans_variable}
+    return {
+        "check_id": check_id,
+        "start": {"line": 73, "col": 33},
+        "end": {"line": 74, "col": 107},
+        "path": (
+            "reporting_engine/user_portal/templates/user_portal/"
+            "application_info_card.html"
+        ),
+        "extra": {
+            "lines": lines,
+            "message": (
+                "Translated strings will not be escaped when rendered in a "
+                "template. This leads to a vulnerability where translators could "
+                "include malicious script tags in their translations. Consider "
+                "using `force_escape` to explicitly escape a translated text."
+            ),
+            "metavars": metavars,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "INFO",
+        },
+    }
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenTicketCrossTagMatch_returnsTrue() -> (
+    None
+):
+    """The inline trans tag bound to another tag's `as sep` is suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability()
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is True
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenInlineTranslateTag_returnsTrue() -> (
+    None
+):
+    """The same cross-tag binding with `translate` is also suppressed."""
+    lines = (
+        '                            <th>{% translate "Targets" %}</th>\n'
+        "                            <td>{% list_separator as sep %}"
+        "{{ scan.target.network_ptr.networks|join:sep }}</td>"
+    )
+    vulnerability = _template_translate_as_no_escape_vulnerability(lines)
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("lines", "variable"),
+    [
+        ('{% trans "Hello world" as title %}\n<p>{{ title }}</p>', "title"),
+        (
+            '{% translate "Hello world" as the_title %}\n<h1>{{ the_title }}</h1>',
+            "the_title",
+        ),
+        (
+            '{% translate "Hello world" context "greeting" as title %}\n{{ title }}',
+            "title",
+        ),
+        ('{% trans "100% done" as title %}\n{{ title }}', "title"),
+    ],
+)
+def testIsNonTranslationVariableTemplateTranslate_whenVariableAssignedByTranslationTag_returnsFalse(
+    lines: str,
+    variable: str,
+) -> None:
+    """Genuine `trans`/`translate ... as var` findings stay reportable."""
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        lines, trans_variable=variable
+    )
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenVariableHasWhitespace_returnsFalse() -> (
+    None
+):
+    """Whitespace around the captured $TRANS is normalized before membership."""
+    lines = '{% trans "Hello world" as title %}\n<p>{{ title }}</p>'
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        lines, trans_variable=" title "
+    )
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenAsOnlyInsideString_returnsTrue() -> (
+    None
+):
+    """An `as` inside the translation string is not an assignment."""
+    lines = (
+        '{% trans "log in as sep" %}\n'
+        "{% list_separator as sep %}\n"
+        "{{ scan.target.network_ptr.networks|join:sep }}"
+    )
+    vulnerability = _template_translate_as_no_escape_vulnerability(lines)
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is True
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenOtherRule_returnsFalse() -> None:
+    """Other template rules are never suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        check_id="python.django.security.audit.xss.some-other-rule.some-other-rule"
+    )
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenMetavarsMissing_returnsFalse() -> (
+    None
+):
+    """A finding without `$TRANS` is never suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability(trans_variable=None)
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testIsNonTranslationVariableTemplateTranslate_whenLinesMissing_returnsFalse() -> (
+    None
+):
+    """A finding without matched lines is never suppressed."""
+    vulnerability = _template_translate_as_no_escape_vulnerability()
+    del vulnerability["extra"]["lines"]
+
+    assert (
+        utils.is_non_translation_variable_template_translate_as_no_escape(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenTranslatedLiteralCrossTagBound_suppressesFinding() -> None:
+    """The exact application_info_card.html false positive is not reported."""
+    json_output = {
+        "path": (
+            "reporting_engine/user_portal/templates/user_portal/"
+            "application_info_card.html"
+        ),
+        "results": [_template_translate_as_no_escape_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenTranslationVariableRenderedWithoutForceEscape_keepsFinding() -> (
+    None
+):
+    """A genuine `trans ... as var` finding still yields the vulnerability."""
+    lines = '{% trans "Hello world" as title %}\n<p>{{ title }}</p>'
+    vulnerability = _template_translate_as_no_escape_vulnerability(
+        lines, trans_variable="title"
+    )
+
+    result = list(utils.parse_results({"results": [vulnerability]}))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Template Translate As No Escape"

@@ -263,6 +263,23 @@ _DETECT_INSECURE_WEBSOCKET_RULE = "detect-insecure-websocket"
 _PICKLE_SERIALIZATION_RULE = "avoid-pickle"
 _PICKLE_SERIALIZATION_FUNCTIONS = frozenset({"dump", "dumps"})
 
+# The upstream template-translate-as-no-escape rule targets a translation
+# captured with `{% trans ... as $TRANS %}` / `{% translate ... as $TRANS %}`
+# and later rendered as `{{ $TRANS }}`. Its generic pattern uses `...`
+# ellipses that can cross tag boundaries: an inline `{% trans "Targets" %}`
+# before another tag such as `{% list_separator as sep %}` binds `$TRANS` to
+# `sep` from the unrelated tag. That inline tag is autoescaped by Django and
+# renders no translation variable. Only a finding whose captured `$TRANS` is
+# not assigned by a `trans`/`translate ... as` tag is suppressed; genuine
+# translation assignments stay reportable.
+_TEMPLATE_TRANSLATE_AS_NO_ESCAPE_RULE = "template-translate-as-no-escape"
+_DJANGO_TAG_PATTERN = re.compile(r"\{%(.*?)%\}", re.DOTALL)
+_DJANGO_QUOTED_STRING_PATTERN = re.compile(
+    r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""", re.DOTALL
+)
+_DJANGO_TRANSLATION_TAG_PATTERN = re.compile(r"\A[\s+-]*(?:trans|translate)\b")
+_DJANGO_AS_VARIABLE_PATTERN = re.compile(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)")
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1248,6 +1265,58 @@ def is_pickle_serialization_avoid_pickle(
     return isinstance(name, str) and name in _PICKLE_SERIALIZATION_FUNCTIONS
 
 
+def _translation_as_variables(lines: str) -> set[str]:
+    variables: set[str] = set()
+    for tag in _DJANGO_TAG_PATTERN.finditer(lines):
+        body = _DJANGO_QUOTED_STRING_PATTERN.sub(" ", tag.group(1))
+        if _DJANGO_TRANSLATION_TAG_PATTERN.search(body) is None:
+            continue
+        assignment = _DJANGO_AS_VARIABLE_PATTERN.search(body)
+        if assignment is not None:
+            variables.add(assignment.group(1))
+    return variables
+
+
+def is_non_translation_variable_template_translate_as_no_escape(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a template-translate-as-no-escape finding with a spurious variable.
+
+    The upstream rule targets a translation assigned to a variable with
+    ``{% trans ... as $TRANS %}`` or ``{% translate ... as $TRANS %}`` and
+    rendered later. Its generic pattern's ellipses can cross tag boundaries, so
+    an inline ``{% trans "Targets" %}`` before another tag such as
+    ``{% list_separator as sep %}`` binds ``$TRANS`` to ``sep`` from the
+    unrelated tag. Django autoescapes the inline translation output, so no
+    unescaped translation variable is rendered. Only the
+    template-translate-as-no-escape rule, only when the captured ``$TRANS`` is
+    not assigned by a ``trans``/``translate ... as`` tag in the matched lines,
+    and only when the rule, lines and ``$TRANS`` are present are suppressed;
+    genuine translation assignments stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _TEMPLATE_TRANSLATE_AS_NO_ESCAPE_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    trans_metavar = metavars.get("$TRANS")
+    if not isinstance(trans_metavar, dict):
+        return False
+    trans_variable = trans_metavar.get("abstract_content")
+    if not isinstance(trans_variable, str) or trans_variable.strip() == "":
+        return False
+    return trans_variable.strip() not in _translation_as_variables(lines)
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1331,6 +1400,8 @@ def parse_results(
         if is_escaped_template_literal_detect_non_literal_regexp(vulnerability):
             continue
         if is_pickle_serialization_avoid_pickle(vulnerability):
+            continue
+        if is_non_translation_variable_template_translate_as_no_escape(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
