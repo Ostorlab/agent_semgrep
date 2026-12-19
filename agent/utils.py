@@ -292,6 +292,20 @@ _SANITIZED_HTML_IDENTIFIER_PATTERN = re.compile(
     r"^(?:sanitized|sanitised)[A-Z][A-Za-z0-9_$]*$"
 )
 
+# The upstream missing-integrity rule flags any <link> or <script> whose
+# external src/href lacks an integrity attribute. A <link rel="canonical">
+# is a metadata hint that loads no subresource, so SRI does not apply; the
+# rule simply does not exclude that link relation. Only the missing-integrity
+# rule and only a <link> tag whose sole rel value is "canonical" are
+# suppressed; executable/resource links and every other rule stay reportable.
+_MISSING_INTEGRITY_RULE = "missing-integrity"
+_LINK_TAG_PATTERN = re.compile(
+    r"<link\b(?P<attributes>[^>]*)>", re.IGNORECASE | re.DOTALL
+)
+_HTML_ATTRIBUTE_PATTERN = re.compile(
+    r"""([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
+)
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1356,6 +1370,43 @@ def is_sanitized_value_react_dangerously_set_inner_html(
     return _SANITIZED_HTML_IDENTIFIER_PATTERN.fullmatch(source) is not None
 
 
+def _link_rel_values(attributes: str) -> list[str]:
+    """Extract every rel attribute value from an HTML tag's attribute string."""
+    rel_values: list[str] = []
+    for attribute in _HTML_ATTRIBUTE_PATTERN.finditer(attributes):
+        if attribute.group(1).lower() != "rel":
+            continue
+        value = attribute.group(2)
+        if value is None:
+            value = attribute.group(3)
+        if value is None:
+            value = attribute.group(4)
+        rel_values.append(value if value is not None else "")
+    return rel_values
+
+
+def is_canonical_link_missing_integrity(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a missing-integrity finding on a canonical metadata link.
+
+    The upstream rule flags every external <link> or <script> without an
+    integrity attribute. A ``<link rel="canonical" href="...">`` is a metadata
+    hint that never fetches a subresource, so the integrity requirement does not
+    apply. Only the missing-integrity rule and only a <link> tag whose single rel
+    value is ``canonical`` (case-insensitive) are suppressed; stylesheets,
+    scripts, other link relations and other rules stay reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _MISSING_INTEGRITY_RULE:
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    tag = _LINK_TAG_PATTERN.fullmatch(source)
+    if tag is None:
+        return False
+    rel_values = _link_rel_values(tag.group("attributes"))
+    return len(rel_values) == 1 and rel_values[0].strip().lower() == "canonical"
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1443,6 +1494,8 @@ def parse_results(
         if is_non_translation_variable_template_translate_as_no_escape(vulnerability):
             continue
         if is_sanitized_value_react_dangerously_set_inner_html(vulnerability):
+            continue
+        if is_canonical_link_missing_integrity(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue

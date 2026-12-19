@@ -3844,3 +3844,180 @@ def testParseResults_whenOtherRuleWithSanitizedValue_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Some Other Rule"
+
+
+MISSING_INTEGRITY_CHECK_ID = "html.security.audit.missing-integrity.missing-integrity"
+CANONICAL_LINK_TAG = '<link rel="canonical" href="https://al-farooq.com/app">'
+
+
+def _missing_integrity_vulnerability(
+    tag: str = CANONICAL_LINK_TAG,
+    *,
+    check_id: str = MISSING_INTEGRITY_CHECK_ID,
+    start_col: int = 1,
+) -> dict[str, Any]:
+    """Build a missing-integrity finding matching the given tag or line."""
+    tag_lines = tag.splitlines()
+    line_count = len(tag_lines)
+    return {
+        "check_id": check_id,
+        "start": {"line": 8, "col": start_col},
+        "end": {
+            "line": 8 + line_count - 1,
+            "col": len(tag_lines[-1].encode("utf-8")) + 1,
+        },
+        "path": "assets/public/app/index.html",
+        "extra": {
+            "lines": tag,
+            "message": "This tag is missing an 'integrity' subresource integrity attribute.",
+            "metavars": {},
+            "metadata": {"technology": ["html"], "impact": "LOW", "references": []},
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsCanonicalLinkMissingIntegrity_whenCanonicalLink_returnsTrue() -> None:
+    """A canonical metadata link requires no integrity hash."""
+    vulnerability = _missing_integrity_vulnerability()
+
+    assert utils.is_canonical_link_missing_integrity(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        CANONICAL_LINK_TAG,
+        "<link rel='canonical' href='https://al-farooq.com/app'>",
+        '<link REL="CANONICAL" href="https://al-farooq.com/app">',
+        '<link href="https://al-farooq.com/app" rel="canonical">',
+        '<link rel=" canonical " href="https://al-farooq.com/app">',
+        '<link href="https://al-farooq.com/app" rel=canonical>',
+    ],
+)
+def testIsCanonicalLinkMissingIntegrity_whenCanonicalVariants_returnsTrue(
+    tag: str,
+) -> None:
+    """Attribute order, quoting, case and surrounding whitespace do not matter."""
+    vulnerability = _missing_integrity_vulnerability(tag)
+
+    assert utils.is_canonical_link_missing_integrity(vulnerability) is True
+
+
+def testIsCanonicalLinkMissingIntegrity_whenMultilineCanonicalLink_returnsTrue() -> (
+    None
+):
+    """A canonical link split across lines is still the same metadata tag."""
+    tag = '<link\n    rel="canonical"\n    href="https://al-farooq.com/app"\n>'
+    vulnerability = _missing_integrity_vulnerability(tag)
+
+    assert utils.is_canonical_link_missing_integrity(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<link rel="stylesheet" href="https://cdn.example.com/app.css">',
+        '<link rel="icon" href="https://cdn.example.com/favicon.ico">',
+        '<link rel="dns-prefetch" href="https://cdn.example.com">',
+        '<script src="https://cdn.example.com/app.js"></script>',
+        '<script rel="canonical" src="https://cdn.example.com/app.js"></script>',
+        '<link data-rel="canonical" href="https://cdn.example.com/app.css">',
+        '<link rel="canonical stylesheet" href="https://cdn.example.com/app.css">',
+        '<link rel="canonical" rel="stylesheet" href="https://cdn.example.com/app.css">',
+        '<link rel="stylesheet" href="https://cdn.example.com/a.css?x=1 rel=canonical">',
+    ],
+)
+def testIsCanonicalLinkMissingIntegrity_whenFetchedResourceOrLookalike_returnsFalse(
+    tag: str,
+) -> None:
+    """Resource links, script tags and rel lookalikes stay reportable."""
+    vulnerability = _missing_integrity_vulnerability(tag)
+
+    assert utils.is_canonical_link_missing_integrity(vulnerability) is False
+
+
+def testIsCanonicalLinkMissingIntegrity_whenOtherRule_returnsFalse() -> None:
+    """Only the missing-integrity rule is suppressed."""
+    vulnerability = _missing_integrity_vulnerability(
+        check_id="html.security.audit.some-other-rule.some-other-rule"
+    )
+
+    assert utils.is_canonical_link_missing_integrity(vulnerability) is False
+
+
+def testIsCanonicalLinkMissingIntegrity_whenBoundsMissing_returnsFalse() -> None:
+    """Missing match bounds cannot establish that the tag is the canonical link."""
+    vulnerability = _missing_integrity_vulnerability()
+    vulnerability.pop("end")
+
+    assert utils.is_canonical_link_missing_integrity(vulnerability) is False
+
+
+def testParseResults_whenCanonicalLinkMissingIntegrity_suppressesFinding() -> None:
+    """The exact canonical-link false positive is not reported."""
+    json_output = {
+        "path": "assets/public/app/index.html",
+        "results": [_missing_integrity_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<link rel="stylesheet" href="https://cdn.example.com/app.css">',
+        '<script src="https://cdn.example.com/app.js"></script>',
+    ],
+)
+def testParseResults_whenFetchedResourceMissingIntegrity_keepsFinding(tag: str) -> None:
+    """A stylesheet or script without integrity is still reported."""
+    json_output = {
+        "path": "assets/public/app/index.html",
+        "results": [_missing_integrity_vulnerability(tag)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Missing Integrity"
+
+
+def testParseResults_whenCanonicalLinkSharesLineWithScript_keepsScriptFinding() -> None:
+    """The exact span identifies the script finding on a minified line."""
+    lines = (
+        '<link rel="canonical" href="https://al-farooq.com/app">'
+        '<script src="https://cdn.example.com/app.js"></script>'
+    )
+    script_tag = '<script src="https://cdn.example.com/app.js"></script>'
+    script_start = lines.index(script_tag) + 1
+    vulnerability = _missing_integrity_vulnerability(lines, start_col=script_start)
+    vulnerability["end"]["col"] = script_start + len(script_tag)
+
+    result = list(
+        utils.parse_results({"path": "index.html", "results": [vulnerability]})
+    )
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Missing Integrity"
+
+
+def testParseResults_whenScriptSharesLineWithCanonicalLink_suppressesCanonicalFinding() -> (
+    None
+):
+    """The exact span identifies the canonical finding on a minified line."""
+    lines = (
+        '<script src="https://cdn.example.com/app.js"></script>'
+        '<link rel="canonical" href="https://al-farooq.com/app">'
+    )
+    canonical_tag = '<link rel="canonical" href="https://al-farooq.com/app">'
+    canonical_start = lines.index(canonical_tag) + 1
+    vulnerability = _missing_integrity_vulnerability(lines, start_col=canonical_start)
+    vulnerability["end"]["col"] = canonical_start + len(canonical_tag)
+
+    result = list(
+        utils.parse_results({"path": "index.html", "results": [vulnerability]})
+    )
+
+    assert result == []
