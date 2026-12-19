@@ -2955,6 +2955,9 @@ def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenTaintedParameterDirec
         "`(id${escapedId})?$`",
         "`(id${escapedId}){2,}$`",
         "`(a+)+${escapedId}$`",
+        "`(a\\+)\\+${escapedId}$`",
+        "`(a\\x2b)${escapedId}$`",
+        "`(a\\u002b)${escapedId}$`",
     ],
 )
 def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenQuantifier_returnsFalse(
@@ -2967,6 +2970,19 @@ def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenQuantifier_returnsFal
     assert (
         utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
         is False
+    )
+
+
+def testIsEscapedTemplateLiteralDetectNonLiteralRegexp_whenBackslashEscapedPlus_returnsTrue() -> (
+    None
+):
+    """An escaped backslash keeps a JS regex `+` escaped and linear."""
+    lines = "citationPattern = new RegExp(`(a\\\\+)(id${escapedId})$`, 'g');"
+    vulnerability = _non_literal_regexp_vulnerability(lines)
+
+    assert (
+        utils.is_escaped_template_literal_detect_non_literal_regexp(vulnerability)
+        is True
     )
 
 

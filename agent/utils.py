@@ -227,10 +227,22 @@ _NON_LITERAL_REGEXP_RULE = "detect-non-literal-regexp"
 _REGEXP_TEMPLATE_LITERAL_PATTERN = re.compile(
     r"^\s*(?:new\s+)?RegExp\s*\(\s*`((?:[^`\\]|\\.)*)`"
 )
-_TEMPLATE_INTERPOLATION_PATTERN = re.compile(r"\$\{([^{}]*)\}")
 _ESCAPED_REGEXP_IDENTIFIER_PATTERN = re.compile(
     r"^(?:escaped|sanitized)[A-Za-z0-9_$]+$", re.IGNORECASE
 )
+_JS_SIMPLE_TEMPLATE_ESCAPES = {
+    "0": "\0",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "`": "`",
+    "$": "$",
+}
+_JS_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -338,33 +350,19 @@ class Vulnerability:
     vulnerability_location: vulnerability_mixin.VulnerabilityLocation | None = None
 
 
-def _matched_source(vulnerability: dict[str, Any]) -> str | None:
-    """Read the single-line sink span; ambiguous or missing bounds stay reportable."""
-    lines = vulnerability.get("extra", {}).get("lines")
-    start = vulnerability.get("start", {})
-    end = vulnerability.get("end", {})
-    if (
-        not isinstance(lines, str)
-        or len(lines.splitlines()) != 1
-        or not isinstance(start.get("line"), int)
-        or start["line"] < 1
-        or start["line"] != end.get("line")
-        or not isinstance(start.get("col"), int)
-        or not isinstance(end.get("col"), int)
-    ):
-        return None
-    source = lines.encode("utf-8")
-    if not 1 <= start["col"] < end["col"] <= len(source) + 1:
-        return None
-    try:
-        return source[start["col"] - 1 : end["col"] - 1].decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+def _matched_source(
+    vulnerability: dict[str, Any], *, allow_multiline: bool = False
+) -> str | None:
+    """Read the exact UTF-8 byte span matched by the finding.
 
-
-def _matched_multiline_source(vulnerability: dict[str, Any]) -> str | None:
-    """Read the exact UTF-8 byte span matched by the finding, across lines."""
-    lines = vulnerability.get("extra", {}).get("lines")
+    Only a single-line span is accepted unless ``allow_multiline`` is set;
+    ambiguous, malformed or missing bounds return None so findings stay
+    reportable.
+    """
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return None
+    lines = extra.get("lines")
     start = vulnerability.get("start")
     end = vulnerability.get("end")
     if (
@@ -383,29 +381,34 @@ def _matched_multiline_source(vulnerability: dict[str, Any]) -> str | None:
     end_col = end["col"]
     if start_line < 1 or end_line < start_line or start_col < 1 or end_col < 1:
         return None
-    split_lines = lines.splitlines()
-    if len(split_lines) != end_line - start_line + 1:
+    if allow_multiline is False and end_line != start_line:
         return None
-    if end_line == start_line:
+    source_lines = lines.splitlines(keepends=True)
+    line_count = end_line - start_line + 1
+    if len(source_lines) != line_count:
+        return None
+    encoded_lines = [line.encode("utf-8") for line in source_lines]
+    if line_count == 1:
         if end_col <= start_col:
             return None
-        source_line = split_lines[0].encode("utf-8")
+        source_line = encoded_lines[0]
         if end_col > len(source_line) + 1:
             return None
-        try:
-            return source_line[start_col - 1 : end_col - 1].decode("utf-8")
-        except UnicodeDecodeError:
+        span = source_line[start_col - 1 : end_col - 1]
+    else:
+        first_line = encoded_lines[0]
+        last_line = encoded_lines[-1]
+        if start_col > len(first_line) + 1 or end_col > len(last_line) + 1:
             return None
-    first_line = split_lines[0].encode("utf-8")
-    last_line = split_lines[-1].encode("utf-8")
-    if start_col > len(first_line) + 1 or end_col > len(last_line) + 1:
-        return None
+        span = (
+            first_line[start_col - 1 :]
+            + b"".join(encoded_lines[1:-1])
+            + last_line[: end_col - 1]
+        )
     try:
-        first_text = first_line[start_col - 1 :].decode("utf-8")
-        last_text = last_line[: end_col - 1].decode("utf-8")
+        return span.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    return "\n".join([first_text, *split_lines[1:-1], last_text])
 
 
 def construct_technical_detail(vulnerability: dict[str, Any], path: str) -> str:
@@ -1001,6 +1004,85 @@ def is_percent_formatting_incomplete_sanitization(
     return _PERCENT_NUMERIC_CONTEXT_PATTERN.search(lines) is not None
 
 
+def _decode_template_literal_escape(
+    template: str, index: int
+) -> tuple[str, int] | None:
+    """Decode the JS template-literal escape starting at ``template[index]``."""
+    if index + 1 >= len(template):
+        return None
+    escaped = template[index + 1]
+    if escaped in ("\n", "\r", "\u2028", "\u2029"):
+        next_index = index + 2
+        if (
+            escaped == "\r"
+            and next_index < len(template)
+            and template[next_index] == "\n"
+        ):
+            next_index += 1
+        return "", next_index
+    simple = _JS_SIMPLE_TEMPLATE_ESCAPES.get(escaped)
+    if simple is not None:
+        return simple, index + 2
+    if escaped == "x":
+        digits = template[index + 2 : index + 4]
+        if len(digits) == 2 and all(char in _JS_HEX_DIGITS for char in digits):
+            return chr(int(digits, 16)), index + 4
+    if escaped == "u":
+        if index + 2 < len(template) and template[index + 2] == "{":
+            closing = template.find("}", index + 3)
+            if closing != -1:
+                digits = template[index + 3 : closing]
+                if (
+                    0 < len(digits) <= 6
+                    and all(char in _JS_HEX_DIGITS for char in digits)
+                    and int(digits, 16) <= 0x10FFFF
+                ):
+                    return chr(int(digits, 16)), closing + 1
+        else:
+            digits = template[index + 2 : index + 6]
+            if len(digits) == 4 and all(char in _JS_HEX_DIGITS for char in digits):
+                return chr(int(digits, 16)), index + 6
+    # Every other escaped character is a NonEscapeCharacter: the backslash is
+    # dropped and the character itself is kept, matching JS template evaluation.
+    return escaped, index + 2
+
+
+def _split_regexp_template_literal(template: str) -> tuple[str, list[str]] | None:
+    """Decode a JS template literal into its static text and expressions.
+
+    Interpolations are replaced with ``a`` in the static text so adjacency with
+    static regex tokens is preserved. Returns None for malformed interpolations
+    or escapes.
+    """
+    static_parts: list[str] = []
+    placeholders: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(template):
+        char = template[index]
+        if char == "\\":
+            decoded = _decode_template_literal_escape(template, index)
+            if decoded is None:
+                return None
+            text, index = decoded
+            current.append(text)
+            continue
+        if char == "$" and index + 1 < len(template) and template[index + 1] == "{":
+            closing = template.find("}", index + 2)
+            if closing == -1 or "{" in template[index + 2 : closing]:
+                return None
+            placeholders.append(template[index + 2 : closing])
+            static_parts.append("".join(current))
+            static_parts.append("a")
+            current = []
+            index = closing + 1
+            continue
+        current.append(char)
+        index += 1
+    static_parts.append("".join(current))
+    return "".join(static_parts), placeholders
+
+
 def _regex_static_template_has_quantifier(pattern: str) -> bool:
     """Return True when a static regex fragment carries a quantifier or repetition."""
     in_character_class = False
@@ -1055,18 +1137,18 @@ def is_escaped_template_literal_detect_non_literal_regexp(
     tainted_argument = arg_metavar.get("abstract_content")
     if not isinstance(tainted_argument, str) or tainted_argument.strip() == "":
         return False
-    source = _matched_multiline_source(vulnerability)
+    source = _matched_source(vulnerability, allow_multiline=True)
     if source is None:
         return False
     template_match = _REGEXP_TEMPLATE_LITERAL_PATTERN.match(source)
     if template_match is None:
         return False
     template = template_match.group(1)
-    placeholders = _TEMPLATE_INTERPOLATION_PATTERN.findall(template)
-    if len(placeholders) == 0:
+    parsed_template = _split_regexp_template_literal(template)
+    if parsed_template is None:
         return False
-    static_template = _TEMPLATE_INTERPOLATION_PATTERN.sub("a", template)
-    if "${" in static_template:
+    static_template, placeholders = parsed_template
+    if len(placeholders) == 0:
         return False
     tainted_identifier = tainted_argument.strip()
     for placeholder in placeholders:
