@@ -4232,6 +4232,81 @@ def testParseResults_whenGmsOtherRule_keepsFinding(check_id: str) -> None:
     assert len(result) == 1
 
 
+# `scripts/check-i18n.mjs` is the reporting_engine_frontend CI check for i18n
+# locale files and Vue translation keys. The upstream
+# path-join-resolve-traversal rule treats every function parameter as
+# attacker-controlled input and flags the script's internal joins even though
+# they only operate on repo-defined locale names for read-only existence and
+# directory checks. Only that rule inside the CI check script is suppressed.
+PATH_JOIN_RESOLVE_TRAVERSAL_CHECK_ID = (
+    "javascript.lang.security.audit.path-traversal."
+    "path-join-resolve-traversal.path-join-resolve-traversal"
+)
+CI_I18N_CHECK_SCRIPT_PATH = "scripts/check-i18n.mjs"
+CI_I18N_CHECK_SCRIPT_LINES = (
+    "        locale => existsSync(join(ROOT, LOCALE_DIR, locale, relPath))",
+    "  f => f.endsWith('.vue') === true && existsSync(join(ROOT, f)) === true",
+    "      const fullPath = join(dir, entry.name)",
+)
+
+
+def _path_join_resolve_traversal_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = PATH_JOIN_RESOLVE_TRAVERSAL_CHECK_ID,
+    lines: str = CI_I18N_CHECK_SCRIPT_LINES[0],
+) -> dict[str, Any]:
+    """Build a semgrep path-join-resolve-traversal finding."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 108, "col": 1},
+        "end": {
+            "line": 108,
+            "col": 1 + len(lines.encode("utf-8")),
+        },
+        "extra": {
+            "message": (
+                "Detected possible user input going into a `path.join` or "
+                "`path.resolve` function."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["javascript", "node.js"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsCiI18nCheckScriptPathJoinTraversal_whenCheckScriptPath_returnsTrue() -> None:
+    """The CI i18n check script path is the suppressed location."""
+    path = CI_I18N_CHECK_SCRIPT_PATH
+    vulnerability = _path_join_resolve_traversal_vulnerability(path)
+
+    assert (
+        utils.is_ci_i18n_check_script_path_join_traversal(vulnerability, path) is True
+    )
+
+
+def testIsCiI18nCheckScriptPathJoinTraversal_whenPrefixedPath_returnsTrue() -> None:
+    """A checkout-prefixed CI i18n check script path is still suppressed."""
+    path = "scripts/check-i18n.mjs"
+    vulnerability = _path_join_resolve_traversal_vulnerability(path)
+
+    assert (
+        utils.is_ci_i18n_check_script_path_join_traversal(
+            vulnerability,
+            "/code/reporting_engine_frontend_abc123/scripts/check-i18n.mjs",
+        )
+        is True
+    )
+
+
 TEMPLATE_EXPLICIT_UNESCAPE_CHECK_ID = "javascript.express.security.audit.xss.pug.explicit-unescape.template-explicit-unescape"
 TEMPLATE_EXPLICIT_UNESCAPE_LINES = "            if (splitted.length != 2) {"
 
@@ -4292,6 +4367,112 @@ def testIsJavascriptInequalityTemplateExplicitUnescape_whenTicketSnippet_returns
     assert (
         utils.is_javascript_inequality_template_explicit_unescape(vulnerability) is True
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scripts/check-l10n.mjs",
+        "scripts/check-i18n-helper.mjs",
+        "scripts/check-i18n.mjs.bak",
+        "scripts/check-i18n.ts",
+        "src/check-i18n.mjs",
+        "src/scripts/check-i18n.mjs",
+        "packages/web/scripts/check-i18n.mjs",
+        "/code/reporting_engine_frontend_abc123/src/scripts/check-i18n.mjs",
+        "src/server/i18n.mjs",
+    ],
+)
+def testIsCiI18nCheckScriptPathJoinTraversal_whenOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Other scripts and application files remain reportable."""
+    vulnerability = _path_join_resolve_traversal_vulnerability(path)
+
+    assert (
+        utils.is_ci_i18n_check_script_path_join_traversal(vulnerability, path) is False
+    )
+
+
+def testIsCiI18nCheckScriptPathJoinTraversal_whenOtherRule_returnsFalse() -> None:
+    """Only path-join-resolve-traversal is suppressed inside the check script."""
+    path = CI_I18N_CHECK_SCRIPT_PATH
+    vulnerability = _path_join_resolve_traversal_vulnerability(
+        path,
+        check_id="javascript.lang.security.audit.detect-eval-with-expression.eval",
+    )
+
+    assert (
+        utils.is_ci_i18n_check_script_path_join_traversal(vulnerability, path) is False
+    )
+
+
+def testIsCiI18nCheckScriptPathJoinTraversal_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _path_join_resolve_traversal_vulnerability(None)
+
+    assert utils.is_ci_i18n_check_script_path_join_traversal(vulnerability, "") is False
+
+
+def testIsCiI18nCheckScriptPathJoinTraversal_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = CI_I18N_CHECK_SCRIPT_PATH
+    vulnerability = _path_join_resolve_traversal_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_ci_i18n_check_script_path_join_traversal(vulnerability, path) is False
+    )
+
+
+@pytest.mark.parametrize("lines", CI_I18N_CHECK_SCRIPT_LINES)
+def testParseResults_whenCiI18nCheckScriptPathJoin_suppressesFinding(
+    lines: str,
+) -> None:
+    """All path-join findings in the CI i18n check script are suppressed."""
+    path = CI_I18N_CHECK_SCRIPT_PATH
+    json_output = {
+        "results": [_path_join_resolve_traversal_vulnerability(path, lines=lines)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenCiI18nCheckScriptFileScan_suppressesFinding() -> None:
+    """A file scan carries the path on the top-level json output."""
+    json_output = {
+        "path": CI_I18N_CHECK_SCRIPT_PATH,
+        "results": [_path_join_resolve_traversal_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenApplicationPathJoin_keepsFinding() -> None:
+    """The same rule in application code stays reported."""
+    path = "src/server/i18n.mjs"
+    json_output = {
+        "results": [_path_join_resolve_traversal_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Path Join Resolve Traversal"
+
+
+def testParseResults_whenOtherRuleInCiI18nCheckScript_keepsFinding() -> None:
+    """Another rule in the CI i18n check script stays reported."""
+    path = CI_I18N_CHECK_SCRIPT_PATH
+    vulnerability = _path_join_resolve_traversal_vulnerability(
+        path,
+        check_id="javascript.lang.security.audit.detect-eval-with-expression.eval",
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
 
 
 @pytest.mark.parametrize(

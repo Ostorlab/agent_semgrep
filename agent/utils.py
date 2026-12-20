@@ -317,6 +317,22 @@ _HTML_ATTRIBUTE_PATTERN = re.compile(
     r"""([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
 )
 
+# `scripts/check-i18n.mjs` is a repository CI check that validates i18n locale
+# files changed in a pull request. The upstream path-join-resolve-traversal
+# taint rule treats every function parameter as attacker-controlled input, so
+# it flags the script's locale iteration, changed-file filter and recursive JSON
+# listing helpers even though they only join repo-defined locale names and
+# changed-file paths for read-only existence and directory checks. That is
+# build-time tooling, not deployed runtime code. Only this rule inside that
+# repository-root CI check script (or a checkout-prefixed absolute copy rooted
+# at `<repo>_<commit>/scripts/check-i18n.mjs`) is suppressed; nested
+# `scripts/check-i18n.mjs` files, application path joins and every other rule
+# stay reportable.
+_PATH_JOIN_RESOLVE_TRAVERSAL_RULE = "path-join-resolve-traversal"
+_CI_I18N_CHECK_SCRIPT_PATH_PATTERN = re.compile(
+    r"^(?:scripts/check-i18n\.mjs|(?:/[^/]+)*/[^/]+_[0-9a-fA-F]{6,40}/scripts/check-i18n\.mjs)$"
+)
+
 # The upstream Pug regex rule `template-explicit-unescape` matches
 # `\w.*(!=)[^=].*` and `!{...}` in `*.pug` files. Its `!=` pattern also matches
 # JavaScript's inequality operator inside embedded scripts or unbuffered code,
@@ -966,6 +982,27 @@ def is_nashorn_engine_resource_eval_detected(
     if str(vulnerability.get("check_id", "")).split(".")[-1] != _EVAL_DETECTED_RULE:
         return False
     return _NASHORN_ENGINE_RESOURCE_PATH_PATTERN.search(path) is not None
+
+
+def is_ci_i18n_check_script_path_join_traversal(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress path-join-resolve-traversal findings in the CI i18n check script.
+
+    ``scripts/check-i18n.mjs`` is a build-time CI check that validates locale
+    files and Vue translation keys from changed-file paths. The upstream rule
+    treats every function parameter as attacker-controlled input and flags its
+    internal joins, although they operate on repo-defined locale names for
+    read-only existence and directory checks. Only the
+    path-join-resolve-traversal rule inside that CI check script is suppressed;
+    application path joins and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _PATH_JOIN_RESOLVE_TRAVERSAL_RULE
+    ):
+        return False
+    return _CI_I18N_CHECK_SCRIPT_PATH_PATTERN.search(path) is not None
 
 
 def is_google_play_services_object_deserialization(
@@ -1711,6 +1748,10 @@ def parse_results(
     for vulnerability in vulnerabilities:
         vulnerability_path = path or vulnerability.get("path")
         if is_nashorn_engine_resource_eval_detected(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_ci_i18n_check_script_path_join_traversal(
             vulnerability, vulnerability_path or ""
         ):
             continue
