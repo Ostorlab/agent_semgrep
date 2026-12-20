@@ -4230,3 +4230,213 @@ def testParseResults_whenGmsOtherRule_keepsFinding(check_id: str) -> None:
     result = list(utils.parse_results({"results": [vulnerability]}))
 
     assert len(result) == 1
+
+
+TEMPLATE_EXPLICIT_UNESCAPE_CHECK_ID = "javascript.express.security.audit.xss.pug.explicit-unescape.template-explicit-unescape"
+TEMPLATE_EXPLICIT_UNESCAPE_LINES = "            if (splitted.length != 2) {"
+
+
+def _template_explicit_unescape_vulnerability(
+    lines: str,
+    *,
+    matched_source: str | None = None,
+    start_col: int | None = None,
+    check_id: str = TEMPLATE_EXPLICIT_UNESCAPE_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a template-explicit-unescape finding for the given matched lines."""
+    source = matched_source if matched_source is not None else lines.lstrip()
+    if start_col is None:
+        start_col = len(lines) - len(source) + 1
+    return {
+        "check_id": check_id,
+        "start": {"line": 79, "col": start_col},
+        "end": {
+            "line": 79,
+            "col": start_col + len(source.encode("utf-8")),
+        },
+        "path": "views/promotionVideo.pug",
+        "extra": {
+            "message": (
+                "Detected an explicit unescape in a Pug template, using either "
+                "'!=' or '!{...}'. If external data can reach these locations, "
+                "your application is exposed to a cross-site scripting (XSS) "
+                "vulnerability. If you must do this, ensure no external data "
+                "can reach this location."
+            ),
+            "lines": lines,
+            "metavars": {
+                "$1": {
+                    "start": {"line": 79, "col": start_col + 20},
+                    "end": {"line": 79, "col": start_col + 22},
+                    "abstract_content": "!=",
+                }
+            },
+            "metadata": {
+                "technology": ["express"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsJavascriptInequalityTemplateExplicitUnescape_whenTicketSnippet_returnsTrue() -> (
+    None
+):
+    """The reported JavaScript inequality operator is not a Pug unescape."""
+    vulnerability = _template_explicit_unescape_vulnerability(
+        TEMPLATE_EXPLICIT_UNESCAPE_LINES, start_col=13
+    )
+
+    assert (
+        utils.is_javascript_inequality_template_explicit_unescape(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        TEMPLATE_EXPLICIT_UNESCAPE_LINES,
+        "      if (a != b) {",
+        "  while (index != length) {",
+        "  return a != b;",
+        "  x = a != b;",
+        "  if (options.timeout != 0) {",
+        "  if (flags.indexOf('x') != -1) {",
+        "  a(href=(foo != bar))",
+    ],
+)
+def testIsJavascriptInequalityTemplateExplicitUnescape_whenJavascriptComparison_returnsTrue(
+    lines: str,
+) -> None:
+    """JavaScript comparisons in scripts, conditionals or code stay suppressed."""
+    vulnerability = _template_explicit_unescape_vulnerability(lines)
+
+    assert (
+        utils.is_javascript_inequality_template_explicit_unescape(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "p!= variable",
+        "p.foo!= variable",
+        'div(class="x")!= html',
+        "a(href!= url)",
+        "a(href != url)",
+        'a(href="x", title != y)',
+        'a(href="x")!= html',
+        'a(title="x != y", href != z)',
+        "a&attributes(attrs)!= html",
+        "a: b(href != url)",
+        "input(disabled != true)",
+        "p #[a(href != url)]",
+    ],
+)
+def testIsJavascriptInequalityTemplateExplicitUnescape_whenPugUnescape_returnsFalse(
+    lines: str,
+) -> None:
+    """Real Pug tag and attribute unescape operators remain reportable."""
+    vulnerability = _template_explicit_unescape_vulnerability(lines)
+
+    assert (
+        utils.is_javascript_inequality_template_explicit_unescape(vulnerability)
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "lines,matched_source",
+    [
+        ("p !{interpolated}", "!{interpolated}"),
+        ("p !{a != b}", "!{a != b}"),
+    ],
+)
+def testIsJavascriptInequalityTemplateExplicitUnescape_whenInterpolation_returnsFalse(
+    lines: str, matched_source: str
+) -> None:
+    """The `!{...}` interpolation pattern is not a JavaScript inequality."""
+    vulnerability = _template_explicit_unescape_vulnerability(
+        lines, matched_source=matched_source, start_col=3
+    )
+
+    assert (
+        utils.is_javascript_inequality_template_explicit_unescape(vulnerability)
+        is False
+    )
+
+
+def testIsJavascriptInequalityTemplateExplicitUnescape_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the template-explicit-unescape rule is suppressed."""
+    vulnerability = _template_explicit_unescape_vulnerability(
+        TEMPLATE_EXPLICIT_UNESCAPE_LINES,
+        start_col=13,
+        check_id="javascript.express.security.audit.xss.pug.var-in-href.var-in-href",
+    )
+
+    assert (
+        utils.is_javascript_inequality_template_explicit_unescape(vulnerability)
+        is False
+    )
+
+
+def testIsJavascriptInequalityTemplateExplicitUnescape_whenBoundsMissing_returnsFalse() -> (
+    None
+):
+    """Missing match bounds cannot establish the operator shape."""
+    vulnerability = _template_explicit_unescape_vulnerability(
+        TEMPLATE_EXPLICIT_UNESCAPE_LINES, start_col=13
+    )
+    vulnerability.pop("end")
+
+    assert (
+        utils.is_javascript_inequality_template_explicit_unescape(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenJavascriptInequalityTemplateExplicitUnescape_suppressesFinding() -> (
+    None
+):
+    """The exact Pug JavaScript inequality finding is not reported."""
+    json_output = {
+        "path": "views/promotionVideo.pug",
+        "results": [
+            _template_explicit_unescape_vulnerability(
+                TEMPLATE_EXPLICIT_UNESCAPE_LINES, start_col=13
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "lines,matched_source,start_col",
+    [
+        ("p!= variable", "p!= variable", 1),
+        ("a(href != url)", "a(href != url)", 1),
+        ("p !{interpolated}", "!{interpolated}", 3),
+    ],
+)
+def testParseResults_whenPugExplicitUnescape_keepsFinding(
+    lines: str, matched_source: str, start_col: int
+) -> None:
+    """A genuine Pug unescape finding is still reported."""
+    json_output = {
+        "path": "views/promotionVideo.pug",
+        "results": [
+            _template_explicit_unescape_vulnerability(
+                lines, matched_source=matched_source, start_col=start_col
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Template Explicit Unescape"
