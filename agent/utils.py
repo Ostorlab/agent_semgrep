@@ -323,11 +323,25 @@ _HTML_ATTRIBUTE_PATTERN = re.compile(
 # it flags the script's locale iteration, changed-file filter and recursive JSON
 # listing helpers even though they only join repo-defined locale names and
 # changed-file paths for read-only existence and directory checks. That is
-# build-time tooling, not deployed runtime code. Only this rule inside that CI
-# check script is suppressed; application path joins and every other rule stay
-# reportable.
+# build-time tooling, not deployed runtime code. Only this rule inside that
+# repository-root CI check script (or a checkout-prefixed absolute copy rooted
+# at `<repo>_<commit>/scripts/check-i18n.mjs`) is suppressed; nested
+# `scripts/check-i18n.mjs` files, application path joins and every other rule
+# stay reportable.
 _PATH_JOIN_RESOLVE_TRAVERSAL_RULE = "path-join-resolve-traversal"
-_CI_I18N_CHECK_SCRIPT_PATH_PATTERN = re.compile(r"(?:^|/)scripts/check-i18n\.mjs$")
+_CI_I18N_CHECK_SCRIPT_PATH_PATTERN = re.compile(
+    r"^(?:scripts/check-i18n\.mjs|(?:/[^/]+)*/[^/]+_[0-9a-fA-F]{6,40}/scripts/check-i18n\.mjs)$"
+)
+
+# The upstream Pug regex rule `template-explicit-unescape` matches
+# `\w.*(!=)[^=].*` and `!{...}` in `*.pug` files. Its `!=` pattern also matches
+# JavaScript's inequality operator inside embedded scripts or unbuffered code,
+# which is not Pug's unescaped-output syntax. Only an infix `!=` comparison that
+# is not a Pug tag/attribute unescape is suppressed; genuine Pug unescape
+# findings stay reportable.
+_TEMPLATE_EXPLICIT_UNESCAPE_RULE = "template-explicit-unescape"
+_PUG_TAG_NAME_PATTERN = re.compile(r"\w(?:[-:\w]*\w)?")
+_PUG_CLASS_ID_TOKEN_PATTERN = re.compile(r"[\w-]+")
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1472,6 +1486,199 @@ def is_canonical_link_missing_integrity(vulnerability: dict[str, Any]) -> bool:
     return len(rel_values) == 1 and rel_values[0].strip().lower() == "canonical"
 
 
+def _pug_attribute_group_end(source: str, open_index: int) -> int | None:
+    """Return the index of the parenthesis closing ``source[open_index]``."""
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    index = open_index
+    while index < len(source):
+        char = source[index]
+        if quote is not None:
+            if escaped is True:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"', "`"):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _skip_pug_attribute_value(source: str, index: int) -> int:
+    """Skip a Pug attribute value expression up to a top-level separator."""
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    while index < len(source):
+        char = source[index]
+        if quote is not None:
+            if escaped is True:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"', "`"):
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (char.isspace() or char == ","):
+            break
+        index += 1
+    return index
+
+
+def _is_pug_attribute_unescape(source: str, open_index: int, target_index: int) -> bool:
+    """Return whether ``target_index`` is a Pug attribute unescape operator."""
+    index = open_index + 1
+    while index <= target_index and index < len(source):
+        while index < len(source) and source[index] in " \t":
+            index += 1
+        if index >= len(source) or source[index] == ")":
+            return False
+        if source[index] == ",":
+            index += 1
+            continue
+        if source[index] in ("'", '"'):
+            quote = source[index]
+            closing = source.find(quote, index + 1)
+            if closing == -1:
+                return False
+            index = closing + 1
+        else:
+            key_start = index
+            while (
+                index < len(source)
+                and source[index].isspace() is False
+                and source[index] not in "!=,)]}"
+            ):
+                index += 1
+            if index == key_start:
+                return False
+        while index < len(source) and source[index] in " \t":
+            index += 1
+        if index == target_index:
+            return source.startswith("!=", index)
+        if index >= len(source) or source[index] == ")":
+            return False
+        if source.startswith("!=", index):
+            index += 2
+        elif source[index] == "=":
+            index += 1
+        else:
+            continue
+        while index < len(source) and source[index] in " \t":
+            index += 1
+        index = _skip_pug_attribute_value(source, index)
+    return False
+
+
+def _is_pug_explicit_unescape_operator_from(
+    source: str, start_index: int, target_index: int
+) -> bool:
+    """Return whether the target is a Pug tag/attribute unescape operator."""
+    tag_match = _PUG_TAG_NAME_PATTERN.match(source, start_index)
+    if tag_match is None:
+        return False
+    index = tag_match.end()
+    while index <= target_index and index < len(source):
+        char = source[index]
+        if char in ".#":
+            token = _PUG_CLASS_ID_TOKEN_PATTERN.match(source, index + 1)
+            if token is None:
+                break
+            index = token.end()
+        elif char == "(":
+            group_end = _pug_attribute_group_end(source, index)
+            if group_end is None:
+                return target_index > index
+            if target_index < group_end:
+                return _is_pug_attribute_unescape(source, index, target_index)
+            index = group_end + 1
+        elif source.startswith("&attributes", index):
+            index += len("&attributes")
+            while index < len(source) and source[index] in " \t":
+                index += 1
+            if index >= len(source) or source[index] != "(":
+                break
+            group_end = _pug_attribute_group_end(source, index)
+            if group_end is None:
+                return target_index > index
+            if target_index < group_end:
+                return _is_pug_attribute_unescape(source, index, target_index)
+            index = group_end + 1
+        elif char == ":" and index + 1 < len(source) and source[index + 1] in " \t":
+            next_start = index + 1
+            while next_start < len(source) and source[next_start] in " \t":
+                next_start += 1
+            return _is_pug_explicit_unescape_operator_from(
+                source, next_start, target_index
+            )
+        else:
+            break
+    return index == target_index
+
+
+def _is_pug_explicit_unescape_operator(source: str, target_index: int) -> bool:
+    """Return whether ``target_index`` is Pug's unescaped-output operator."""
+    if "#[" in source[:target_index]:
+        return True
+    return _is_pug_explicit_unescape_operator_from(source, 0, target_index)
+
+
+def _last_inequality_operator(source: str) -> int | None:
+    """Find the last `!=` the rule's greedy regex captures."""
+    operator_index = None
+    search_from = 0
+    while True:
+        found = source.find("!=", search_from)
+        if found == -1:
+            return operator_index
+        search_from = found + 2
+        if found + 2 >= len(source) or source[found + 2] == "=":
+            continue
+        operator_index = found
+
+
+def is_javascript_inequality_template_explicit_unescape(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a Pug finding whose match is a JavaScript `!=` comparison.
+
+    The upstream `template-explicit-unescape` regex matches any `!=` in a
+    `.pug` file, including the JavaScript inequality operator inside embedded
+    scripts, conditionals or unbuffered code. That is not Pug's unescaped-output
+    syntax. Suppress only when the matched token is a JavaScript inequality
+    operator, not a Pug tag or attribute unescape; the `!{...}` interpolation
+    pattern and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _TEMPLATE_EXPLICIT_UNESCAPE_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability)
+    if source is None or re.match(r"\w", source) is None:
+        return False
+    operator_index = _last_inequality_operator(source)
+    if operator_index is None or source[:operator_index].strip() == "":
+        return False
+    return _is_pug_explicit_unescape_operator(source, operator_index) is False
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1569,6 +1776,8 @@ def parse_results(
         if is_sanitized_value_react_dangerously_set_inner_html(vulnerability):
             continue
         if is_canonical_link_missing_integrity(vulnerability):
+            continue
+        if is_javascript_inequality_template_explicit_unescape(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
