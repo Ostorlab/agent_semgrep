@@ -178,6 +178,18 @@ _FIREBASE_IID_SDK_PATH_PATTERN = re.compile(r"(?:^|/)com/google/firebase/iid/")
 _OBJECT_DESERIALIZATION_RULE = "object-deserialization"
 _GOOGLE_PLAY_SERVICES_PATH_PATTERN = re.compile(r"(?:^|/)com/google/android/gms/")
 
+# The upstream unknown-value-with-script-tag rule is a heuristic that flags a
+# variable assigned from a call and later placed in a string containing
+# `<script>`. In a JavaScript/TypeScript unit-test file (a Jest `*.test.ts` or
+# `*.spec.ts` file, or any file under `__tests__/`) that variable is test
+# fixture data, not code executed with attacker-controlled input in production.
+# Only that rule inside test-file paths is suppressed; the same rule in runtime
+# code and every other rule stay reportable.
+_UNKNOWN_VALUE_WITH_SCRIPT_TAG_RULE = "unknown-value-with-script-tag"
+_JAVASCRIPT_TEST_FILE_PATH_PATTERN = re.compile(
+    r"(?:\.(?:test|spec)\.[cm]?[jt]sx?$)|(?:^|/)(?:__tests__|__test__)/"
+)
+
 # The upstream insecure-file-permissions rule flags any group/other execute
 # bit, including the conventional 0755 of an executable script or shim. Its
 # suggested 0644 mode is equally world-readable, so for a file meant to be
@@ -1044,6 +1056,27 @@ def is_google_play_services_object_deserialization(
     return _GOOGLE_PLAY_SERVICES_PATH_PATTERN.search(path) is not None
 
 
+def is_unit_test_file_unknown_value_with_script_tag(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress an unknown-value-with-script-tag finding in a unit-test file.
+
+    The upstream rule is a heuristic that flags a variable assigned from a
+    function call and later used in a string containing ``<script>``. In a
+    JavaScript/TypeScript unit-test file (``*.test.*``/``*.spec.*`` or a file
+    under ``__tests__/``) that value is test fixture data, not runtime code
+    reachable with attacker-controlled input. Only the
+    unknown-value-with-script-tag rule inside such a test path is suppressed;
+    runtime code and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _UNKNOWN_VALUE_WITH_SCRIPT_TAG_RULE
+    ):
+        return False
+    return _JAVASCRIPT_TEST_FILE_PATH_PATTERN.search(path) is not None
+
+
 def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
     """Suppress a weak-rsa finding inside the bundled Firebase IID SDK.
 
@@ -1821,6 +1854,10 @@ def parse_results(
         ):
             continue
         if is_google_play_services_object_deserialization(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_unit_test_file_unknown_value_with_script_tag(
             vulnerability, vulnerability_path or ""
         ):
             continue
