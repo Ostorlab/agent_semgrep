@@ -4621,3 +4621,196 @@ def testParseResults_whenPugExplicitUnescape_keepsFinding(
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Template Explicit Unescape"
+
+
+UNKNOWN_VALUE_WITH_SCRIPT_TAG_CHECK_ID = (
+    "javascript.lang.security.audit.unknown-value-with-script-tag."
+    "unknown-value-with-script-tag"
+)
+UNKNOWN_VALUE_WITH_SCRIPT_TAG_LINES = "const series = withFieldConfig([services], {"
+
+
+def _unknown_value_with_script_tag_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = UNKNOWN_VALUE_WITH_SCRIPT_TAG_CHECK_ID,
+    lines: str = UNKNOWN_VALUE_WITH_SCRIPT_TAG_LINES,
+) -> dict[str, Any]:
+    """Build an unknown-value-with-script-tag finding for the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 781, "col": 37},
+        "end": {"line": 781, "col": 37 + len("services")},
+        "extra": {
+            "message": (
+                "Cannot determine what 'services' is and it is used with a "
+                "'<script>' tag. This could be susceptible to cross-site "
+                "scripting (XSS). Ensure 'services' is not externally "
+                "controlled, or sanitize this data."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["javascript", "typescript"],
+                "impact": "LOW",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenJestTestFile_returnsTrue() -> None:
+    """A Jest *.test.ts fixture file is not runtime code."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/renderContent.test.js",
+        "src/renderContent.test.jsx",
+        "src/renderContent.test.tsx",
+        "src/renderContent.spec.js",
+        "src/renderContent.spec.ts",
+        "src/renderContent.test.mjs",
+        "src/renderContent.test.cjs",
+        "src/renderContent.test.mts",
+        "src/renderContent.test.cts",
+        "src/__tests__/renderContent.ts",
+        "src/__test__/renderContent.js",
+        "/code/grafana_abc123/public/renderContent.test.ts",
+    ],
+)
+def testIsUnitTestFileUnknownValueWithScriptTag_whenUnitTestPath_returnsTrue(
+    path: str,
+) -> None:
+    """JavaScript/TypeScript unit-test paths are suppressed."""
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/public/app/plugins/panel/text/v2/renderContent.ts",
+        "src/renderContent.tsx",
+        "src/renderContent.js",
+        "src/contest.js",
+        "src/testing/renderContent.ts",
+        "src/renderContent.test.ts.bak",
+        "src/renderContent.test.helper.ts",
+        "src/testRenderer.ts",
+        "packages/runtime/renderContent.ts",
+    ],
+)
+def testIsUnitTestFileUnknownValueWithScriptTag_whenRuntimePath_returnsFalse(
+    path: str,
+) -> None:
+    """Runtime files remain reportable."""
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is False
+    )
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenOtherRule_returnsFalse() -> None:
+    """Only unknown-value-with-script-tag is suppressed inside a test file."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(
+        path,
+        check_id="javascript.lang.security.audit.detect-eval-with-expression.eval",
+    )
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is False
+    )
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _unknown_value_with_script_tag_vulnerability(
+        "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    )
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, "")
+        is False
+    )
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenUnknownValueWithScriptTagInTestFile_suppressesFinding() -> (
+    None
+):
+    """The reported Jest unit-test fixture is suppressed end to end."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    json_output = {
+        "results": [_unknown_value_with_script_tag_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenFileScanTestFile_suppressesFinding() -> None:
+    """A file scan carries the test-file path on the top-level json output."""
+    path = "src/renderContent.test.ts"
+    json_output = {
+        "path": path,
+        "results": [_unknown_value_with_script_tag_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenUnknownValueWithScriptTagInRuntimeFile_keepsFinding() -> None:
+    """The same rule in runtime code stays reported."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.ts"
+    json_output = {
+        "results": [_unknown_value_with_script_tag_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Unknown Value With Script Tag"
+
+
+def testParseResults_whenOtherRuleInTestFile_keepsFinding() -> None:
+    """Another rule in a test file stays reported."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(
+        path,
+        check_id="javascript.lang.security.audit.detect-eval-with-expression.eval",
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
