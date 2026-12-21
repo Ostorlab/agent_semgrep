@@ -1776,7 +1776,7 @@ def is_local_path_module_non_literal_import(
         return False
     try:
         call = ast.parse(textwrap.dedent(source).strip(), mode="eval").body
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     if not isinstance(call, ast.Call) or len(call.args) != 1 or call.keywords:
         return False

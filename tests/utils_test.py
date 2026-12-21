@@ -1,5 +1,6 @@
 """Unittests for Semgrep Agent Utilities"""
 
+import ast
 from typing import Any
 
 import pytest
@@ -4776,3 +4777,45 @@ def testParseResults_whenDynamicImportNonLiteral_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Non Literal Import"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "importlib.import_module(",
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem}")\x00',
+        (
+            "importlib.import_module("
+            + "(" * 2000
+            + 'f"steps.{path.parent.name}.{path.stem}"'
+            + ")" * 2000
+            + ")"
+        ),
+    ],
+)
+def testIsLocalPathModuleNonLiteralImport_whenUnparseableSource_returnsFalse(
+    source: str,
+) -> None:
+    """Malformed, null-byte or deeply nested source declines suppression safely."""
+    vulnerability = _non_literal_import_vulnerability()
+    vulnerability["extra"]["lines"] = source
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsLocalPathModuleNonLiteralImport_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    monkeypatch.setattr(ast, "parse", raising_parse)
+    vulnerability = _non_literal_import_vulnerability()
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
