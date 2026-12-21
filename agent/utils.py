@@ -343,6 +343,24 @@ _TEMPLATE_EXPLICIT_UNESCAPE_RULE = "template-explicit-unescape"
 _PUG_TAG_NAME_PATTERN = re.compile(r"\w(?:[-:\w]*\w)?")
 _PUG_CLASS_ID_TOKEN_PATTERN = re.compile(r"[\w-]+")
 
+# The upstream Django rule `no-csrf-exempt` flags any view decorated with
+# `@csrf_exempt`. A SAML Assertion Consumer Service endpoint must be
+# CSRF-exempt: the identity provider POSTs a signed `SAMLResponse` without an
+# authenticated session or CSRF token, and the view validates it through the
+# SAML library (`process_response` and identity-provider validation). Only the
+# no-csrf-exempt rule, only an ACS-named view, and only when its body processes
+# and validates a SAML response are suppressed; every other CSRF-exempt view and
+# every other rule stay reportable.
+_NO_CSRF_EXEMPT_RULE = "no-csrf-exempt"
+_SAML_ACS_FUNCTION_NAME_PATTERN = re.compile(r"(?:^|_)acs(?:_|$)", re.IGNORECASE)
+_SAML_RESPONSE_PROCESSING_PATTERN = re.compile(r"\bprocess_response\s*\(")
+_SAML_RESPONSE_VALIDATION_PATTERN = re.compile(
+    r"\b(?:OneLogin_Saml2_Auth|SAMLResponse|_is_identity_provider_valid)\b"
+)
+_SAML_ACS_DEFINITION_PATTERN = re.compile(
+    r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE
+)
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1679,6 +1697,53 @@ def is_javascript_inequality_template_explicit_unescape(
     return _is_pug_explicit_unescape_operator(source, operator_index) is False
 
 
+def _no_csrf_exempt_function_name(
+    vulnerability: dict[str, Any], lines: str
+) -> str | None:
+    """Return the decorated function name of a no-csrf-exempt finding."""
+    extra = vulnerability.get("extra")
+    metavars = extra.get("metavars") if isinstance(extra, dict) else None
+    if isinstance(metavars, dict):
+        function_metavar = metavars.get("$R")
+        if isinstance(function_metavar, dict):
+            abstract_content = function_metavar.get("abstract_content")
+            if isinstance(abstract_content, str) and abstract_content.strip() != "":
+                return abstract_content.strip()
+    match = _SAML_ACS_DEFINITION_PATTERN.search(lines)
+    return match.group(1) if match is not None else None
+
+
+def is_saml_acs_no_csrf_exempt(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a no-csrf-exempt finding on a SAML Assertion Consumer Service.
+
+    The upstream rule flags any view decorated with `@csrf_exempt`. A SAML ACS
+    endpoint legitimately needs that exemption: the identity provider POSTs a
+    signed `SAMLResponse` without a user session or CSRF token, and the view
+    processes and validates it through the SAML library. Only the no-csrf-exempt
+    rule, only an ACS-named view, and only when its matched body calls
+    `process_response` together with SAML response or identity-provider
+    validation code are suppressed. Other CSRF-exempt views and every other
+    rule stay reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _NO_CSRF_EXEMPT_RULE:
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str) or lines.strip() == "":
+        return False
+    function_name = _no_csrf_exempt_function_name(vulnerability, lines)
+    if (
+        function_name is None
+        or _SAML_ACS_FUNCTION_NAME_PATTERN.search(function_name) is None
+    ):
+        return False
+    if _SAML_RESPONSE_PROCESSING_PATTERN.search(lines) is None:
+        return False
+    return _SAML_RESPONSE_VALIDATION_PATTERN.search(lines) is not None
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1778,6 +1843,8 @@ def parse_results(
         if is_canonical_link_missing_integrity(vulnerability):
             continue
         if is_javascript_inequality_template_explicit_unescape(vulnerability):
+            continue
+        if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue

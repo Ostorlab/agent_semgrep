@@ -4621,3 +4621,164 @@ def testParseResults_whenPugExplicitUnescape_keepsFinding(
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Template Explicit Unescape"
+
+
+NO_CSRF_EXEMPT_CHECK_ID = "python.django.security.audit.csrf-exempt.no-csrf-exempt"
+NO_CSRF_EXEMPT_LINES = """@django_csrf.csrf_exempt
+def acs(request):
+    \"\"\"Returns token based on SAML response.\"\"\"
+    try:
+        req = prepare_django_request(request)
+        saml_settings = public.prepare_setting(saml_config, organisation_model)
+        auth = saml_auth_lib.OneLogin_Saml2_Auth(req, old_settings=saml_settings)
+        auth.process_response()
+        errors = auth.get_errors()
+        if errors is not None and len(errors) == 0:
+            response = auth.response_class(
+                saml_settings, req["post_data"]["SAMLResponse"]
+            )
+            identity_providers = response.get_issuers()
+            email = auth.get_nameid().lower()
+            if _is_identity_provider_valid(saml_config, identity_providers) is True:
+                return login_user(request, email)
+    except Exception as e:
+        logger.error("error %s", e)"""
+
+
+def _no_csrf_exempt_vulnerability(
+    lines: str = NO_CSRF_EXEMPT_LINES,
+    *,
+    function_name: str | None = "acs",
+    check_id: str = NO_CSRF_EXEMPT_CHECK_ID,
+    path: str = "reporting_engine/saml_auth/views.py",
+) -> dict[str, Any]:
+    """Build a no-csrf-exempt finding for the given matched lines."""
+    extra: dict[str, Any] = {
+        "message": (
+            "Detected usage of @csrf_exempt, which indicates that there is no "
+            "CSRF token set for this route."
+        ),
+        "lines": lines,
+        "metadata": {
+            "technology": ["django"],
+            "impact": "MEDIUM",
+            "references": ["https://owasp.org/Top10/A01_2021-Broken_Access_Control"],
+        },
+        "severity": "WARNING",
+    }
+    if function_name is not None:
+        extra["metavars"] = {
+            "$R": {
+                "start": {"line": 89, "col": 5},
+                "end": {"line": 89, "col": 5 + len(function_name)},
+                "abstract_content": function_name,
+            }
+        }
+    return {
+        "check_id": check_id,
+        "path": path,
+        "start": {"line": 88, "col": 1},
+        "end": {"line": 105, "col": 1},
+        "extra": extra,
+    }
+
+
+def testIsSamlAcsNoCsrfExempt_whenTicketSnippet_returnsTrue() -> None:
+    """A SAML ACS view with csrf_exempt is a protocol-required exemption."""
+    vulnerability = _no_csrf_exempt_vulnerability()
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is True
+
+
+def testIsSamlAcsNoCsrfExempt_whenFunctionNameOnlyInLines_returnsTrue() -> None:
+    """The decorated function name can come from the matched lines."""
+    vulnerability = _no_csrf_exempt_vulnerability(function_name=None)
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is True
+
+
+def testIsSamlAcsNoCsrfExempt_whenSAMLNamedACSFunction_returnsTrue() -> None:
+    """SAML-prefixed ACS handler names stay suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability(
+        NO_CSRF_EXEMPT_LINES.replace("def acs(", "def saml_acs(", 1),
+        function_name="saml_acs",
+    )
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "@django_csrf.csrf_exempt\ndef acs(request):\n    return login_user(request)",
+        "@django_csrf.csrf_exempt\ndef submit(request):\n    return HttpResponse(request.POST['value'])",
+        "@django_csrf.csrf_exempt\ndef acs(request):\n    result = helper.process_response()\n    return HttpResponse(result)",
+        "@django_csrf.csrf_exempt\ndef acs(request):\n    data = request.POST['SAMLResponse']\n    return HttpResponse(data)",
+        "@django_csrf.csrf_exempt\ndef dashboard(request):\n    auth = saml_auth_lib.OneLogin_Saml2_Auth(req)\n    auth.process_response()\n    return HttpResponse(auth.get_nameid())",
+    ],
+)
+def testIsSamlAcsNoCsrfExempt_whenNotSamlAcsEndpoint_returnsFalse(lines: str) -> None:
+    """Plain CSRF-exempt views and partial SAML shapes stay reportable."""
+    vulnerability = _no_csrf_exempt_vulnerability(lines, function_name=None)
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenMetavarNamesOtherFunction_returnsFalse() -> None:
+    """The finding's captured function name must be an ACS handler."""
+    vulnerability = _no_csrf_exempt_vulnerability(function_name="dashboard")
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenOtherRule_returnsFalse() -> None:
+    """Only the no-csrf-exempt rule is suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability(
+        check_id="python.django.security.audit.avoid-mark-safe.avoid-mark-safe"
+    )
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenLinesMissing_returnsFalse() -> None:
+    """A finding without matched lines is never suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability()
+    vulnerability["extra"].pop("lines")
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenExtraMissing_returnsFalse() -> None:
+    """A finding without extra metadata is never suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability()
+    vulnerability.pop("extra")
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testParseResults_whenSamlAcsNoCsrfExempt_suppressesFinding() -> None:
+    """The SAML ACS CSRF-exempt finding is not reported."""
+    json_output = {
+        "path": "reporting_engine/saml_auth/views.py",
+        "results": [_no_csrf_exempt_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenOtherCsrfExemptView_keepsFinding() -> None:
+    """A regular CSRF-exempt view is still reported."""
+    lines = (
+        "@django_csrf.csrf_exempt\n"
+        "def submit(request):\n"
+        "    return HttpResponse(request.POST['value'])"
+    )
+    json_output = {
+        "path": "reporting_engine/web/views.py",
+        "results": [_no_csrf_exempt_vulnerability(lines, function_name="submit")],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "No Csrf Exempt"
