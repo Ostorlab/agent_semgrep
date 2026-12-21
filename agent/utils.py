@@ -1692,20 +1692,22 @@ def is_javascript_inequality_template_explicit_unescape(
 
 
 def _static_func_expression_class(lines: str) -> ast.ClassDef | None:
-    """Parse the matched source and return its class when it directly extends `Func`."""
+    """Parse matched source for a plain class whose sole base is `Func`."""
     try:
         module = ast.parse(textwrap.dedent(lines).strip())
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     if len(module.body) != 1 or not isinstance(module.body[0], ast.ClassDef):
         return None
     class_def = module.body[0]
-    is_func_subclass = any(
-        (isinstance(base, ast.Name) and base.id == "Func")
-        or (isinstance(base, ast.Attribute) and base.attr == "Func")
-        for base in class_def.bases
-    )
-    if is_func_subclass is False:
+    if class_def.keywords or class_def.decorator_list:
+        return None
+    if len(class_def.bases) != 1:
+        return None
+    base = class_def.bases[0]
+    if not (isinstance(base, ast.Name) and base.id == "Func") and not (
+        isinstance(base, ast.Attribute) and base.attr == "Func"
+    ):
         return None
     return class_def
 
@@ -1716,11 +1718,12 @@ def is_static_sql_function_extends_custom_expression(
     """Suppress a custom-expression finding for a static `Func` wrapper.
 
     The upstream `extends-custom-expression` rule matches any class extending a
-    Django expression type. A subclass that only sets a literal SQL `function`
-    name and `output_field` does not build SQL itself and accepts no
-    user-controlled SQL text, so it is not an injection sink. Subclasses that
-    define `as_sql`, a custom `template`, another attribute or a dynamic
-    function name remain reportable.
+    Django expression type. A plain subclass that directly extends only `Func`
+    (with no other bases, decorators or class keywords) and only sets a literal
+    SQL `function` name and `output_field` does not build SQL itself and accepts
+    no user-controlled SQL text, so it is not an injection sink. Subclasses that
+    define `as_sql`, a custom `template`, another attribute, another base, a
+    decorator, class keywords or a dynamic function name remain reportable.
     """
     if (
         str(vulnerability.get("check_id", "")).split(".")[-1]

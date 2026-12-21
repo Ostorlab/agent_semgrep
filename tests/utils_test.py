@@ -1,5 +1,6 @@
 """Unittests for Semgrep Agent Utilities"""
 
+import ast
 from typing import Any
 
 import pytest
@@ -4708,6 +4709,11 @@ def _extends_custom_expression_vulnerability(
             '        function = "BTRIM"\n'
             "        output_field = db_models.TextField()"
         ),
+        (
+            "class _PlainFunc(Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
     ],
 )
 def testIsStaticSqlFunctionExtendsCustomExpression_whenStaticWrapper_returnsTrue(
@@ -4749,6 +4755,32 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenStaticWrapper_returnsTrue
         "class _BTrim(db_models.Func): pass",
         "class _Broken(db_models.Func)",
         "x = 1",
+        (
+            "class _BTrimWithMixin(db_models.Func, SqlMixin):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _BTrimMixinFirst(SqlMixin, db_models.Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "@register_expression\n"
+            "class _Decorated(db_models.Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _WithMetaclass(db_models.Func, metaclass=ExpressionMeta):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _GenericBase(GenericBase[db_models.Func]):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
     ],
 )
 def testIsStaticSqlFunctionExtendsCustomExpression_whenCustomSql_returnsFalse(
@@ -4835,3 +4867,50 @@ def testParseResults_whenCustomExpressionBuildsSql_keepsFinding(lines: str) -> N
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Extends Custom Expression"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (
+            "class _NullByte(db_models.Func):\n"
+            '    function = "BTRIM"\x00\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _DeeplyNested(db_models.Func):\n"
+            "    function = " + "(" * 2000 + '"BTRIM"' + ")" * 2000
+        ),
+    ],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenUnparseableSource_returnsFalse(
+    lines: str,
+) -> None:
+    """Malformed, null-byte or deeply nested class source declines suppression."""
+    vulnerability = _extends_custom_expression_vulnerability(lines)
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _extends_custom_expression_vulnerability(
+        BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES
+    )
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )
