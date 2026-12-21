@@ -4624,6 +4624,559 @@ def testParseResults_whenPugExplicitUnescape_keepsFinding(
     assert findings[0].entry.title == "Template Explicit Unescape"
 
 
+NO_CSRF_EXEMPT_CHECK_ID = "python.django.security.audit.csrf-exempt.no-csrf-exempt"
+NO_CSRF_EXEMPT_LINES = """@django_csrf.csrf_exempt
+def acs(request):
+    \"\"\"Returns token based on SAML response.\"\"\"
+    try:
+        req = prepare_django_request(request)
+        saml_settings = public.prepare_setting(saml_config, organisation_model)
+        auth = saml_auth_lib.OneLogin_Saml2_Auth(req, old_settings=saml_settings)
+        auth.process_response()
+        errors = auth.get_errors()
+        if errors is not None and len(errors) == 0:
+            response = auth.response_class(
+                saml_settings, req["post_data"]["SAMLResponse"]
+            )
+            identity_providers = response.get_issuers()
+            email = auth.get_nameid().lower()
+            if _is_identity_provider_valid(saml_config, identity_providers) is True:
+                return login_user(request, email)
+    except Exception as e:
+        logger.error("error %s", e)"""
+
+
+def _no_csrf_exempt_vulnerability(
+    lines: str = NO_CSRF_EXEMPT_LINES,
+    *,
+    function_name: str | None = "acs",
+    check_id: str = NO_CSRF_EXEMPT_CHECK_ID,
+    path: str = "reporting_engine/saml_auth/views.py",
+) -> dict[str, Any]:
+    """Build a no-csrf-exempt finding for the given matched lines."""
+    extra: dict[str, Any] = {
+        "message": (
+            "Detected usage of @csrf_exempt, which indicates that there is no "
+            "CSRF token set for this route."
+        ),
+        "lines": lines,
+        "metadata": {
+            "technology": ["django"],
+            "impact": "MEDIUM",
+            "references": ["https://owasp.org/Top10/A01_2021-Broken_Access_Control"],
+        },
+        "severity": "WARNING",
+    }
+    if function_name is not None:
+        extra["metavars"] = {
+            "$R": {
+                "start": {"line": 89, "col": 5},
+                "end": {"line": 89, "col": 5 + len(function_name)},
+                "abstract_content": function_name,
+            }
+        }
+    return {
+        "check_id": check_id,
+        "path": path,
+        "start": {"line": 88, "col": 1},
+        "end": {"line": 105, "col": 1},
+        "extra": extra,
+    }
+
+
+def testIsSamlAcsNoCsrfExempt_whenTicketSnippet_returnsTrue() -> None:
+    """A SAML ACS view with csrf_exempt is a protocol-required exemption."""
+    vulnerability = _no_csrf_exempt_vulnerability()
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is True
+
+
+def testIsSamlAcsNoCsrfExempt_whenFunctionNameOnlyInLines_returnsTrue() -> None:
+    """The decorated function name can come from the matched lines."""
+    vulnerability = _no_csrf_exempt_vulnerability(function_name=None)
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is True
+
+
+def testIsSamlAcsNoCsrfExempt_whenSAMLNamedACSFunction_returnsTrue() -> None:
+    """SAML-prefixed ACS handler names stay suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability(
+        NO_CSRF_EXEMPT_LINES.replace("def acs(", "def saml_acs(", 1),
+        function_name="saml_acs",
+    )
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "@django_csrf.csrf_exempt\ndef acs(request):\n    return login_user(request)",
+        "@django_csrf.csrf_exempt\ndef submit(request):\n    return HttpResponse(request.POST['value'])",
+        "@django_csrf.csrf_exempt\ndef acs(request):\n    result = helper.process_response()\n    return HttpResponse(result)",
+        "@django_csrf.csrf_exempt\ndef acs(request):\n    data = request.POST['SAMLResponse']\n    return HttpResponse(data)",
+        "@django_csrf.csrf_exempt\ndef dashboard(request):\n    auth = saml_auth_lib.OneLogin_Saml2_Auth(req)\n    auth.process_response()\n    return HttpResponse(auth.get_nameid())",
+    ],
+)
+def testIsSamlAcsNoCsrfExempt_whenNotSamlAcsEndpoint_returnsFalse(lines: str) -> None:
+    """Plain CSRF-exempt views and partial SAML shapes stay reportable."""
+    vulnerability = _no_csrf_exempt_vulnerability(lines, function_name=None)
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenMetavarNamesOtherFunction_returnsFalse() -> None:
+    """The finding's captured function name must be an ACS handler."""
+    vulnerability = _no_csrf_exempt_vulnerability(function_name="dashboard")
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenOtherRule_returnsFalse() -> None:
+    """Only the no-csrf-exempt rule is suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability(
+        check_id="python.django.security.audit.avoid-mark-safe.avoid-mark-safe"
+    )
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenLinesMissing_returnsFalse() -> None:
+    """A finding without matched lines is never suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability()
+    vulnerability["extra"].pop("lines")
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testIsSamlAcsNoCsrfExempt_whenExtraMissing_returnsFalse() -> None:
+    """A finding without extra metadata is never suppressed."""
+    vulnerability = _no_csrf_exempt_vulnerability()
+    vulnerability.pop("extra")
+
+    assert utils.is_saml_acs_no_csrf_exempt(vulnerability) is False
+
+
+def testParseResults_whenSamlAcsNoCsrfExempt_suppressesFinding() -> None:
+    """The SAML ACS CSRF-exempt finding is not reported."""
+    json_output = {
+        "path": "reporting_engine/saml_auth/views.py",
+        "results": [_no_csrf_exempt_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenOtherCsrfExemptView_keepsFinding() -> None:
+    """A regular CSRF-exempt view is still reported."""
+    lines = (
+        "@django_csrf.csrf_exempt\n"
+        "def submit(request):\n"
+        "    return HttpResponse(request.POST['value'])"
+    )
+    json_output = {
+        "path": "reporting_engine/web/views.py",
+        "results": [_no_csrf_exempt_vulnerability(lines, function_name="submit")],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "No Csrf Exempt"
+
+
+UNKNOWN_VALUE_WITH_SCRIPT_TAG_CHECK_ID = (
+    "javascript.lang.security.audit.unknown-value-with-script-tag."
+    "unknown-value-with-script-tag"
+)
+UNKNOWN_VALUE_WITH_SCRIPT_TAG_LINES = "const series = withFieldConfig([services], {"
+
+
+def _unknown_value_with_script_tag_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = UNKNOWN_VALUE_WITH_SCRIPT_TAG_CHECK_ID,
+    lines: str = UNKNOWN_VALUE_WITH_SCRIPT_TAG_LINES,
+) -> dict[str, Any]:
+    """Build an unknown-value-with-script-tag finding for the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 781, "col": 37},
+        "end": {"line": 781, "col": 37 + len("services")},
+        "extra": {
+            "message": (
+                "Cannot determine what 'services' is and it is used with a "
+                "'<script>' tag. This could be susceptible to cross-site "
+                "scripting (XSS). Ensure 'services' is not externally "
+                "controlled, or sanitize this data."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["javascript", "typescript"],
+                "impact": "LOW",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenJestTestFile_returnsTrue() -> None:
+    """A Jest *.test.ts fixture file is not runtime code."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/renderContent.test.js",
+        "src/renderContent.test.jsx",
+        "src/renderContent.test.tsx",
+        "src/renderContent.spec.js",
+        "src/renderContent.spec.ts",
+        "src/renderContent.test.mjs",
+        "src/renderContent.test.cjs",
+        "src/renderContent.test.mts",
+        "src/renderContent.test.cts",
+        "src/__tests__/renderContent.ts",
+        "src/__test__/renderContent.js",
+        "/code/grafana_abc123/public/renderContent.test.ts",
+    ],
+)
+def testIsUnitTestFileUnknownValueWithScriptTag_whenUnitTestPath_returnsTrue(
+    path: str,
+) -> None:
+    """JavaScript/TypeScript unit-test paths are suppressed."""
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/public/app/plugins/panel/text/v2/renderContent.ts",
+        "src/renderContent.tsx",
+        "src/renderContent.js",
+        "src/contest.js",
+        "src/testing/renderContent.ts",
+        "src/renderContent.test.ts.bak",
+        "src/renderContent.test.helper.ts",
+        "src/testRenderer.ts",
+        "packages/runtime/renderContent.ts",
+    ],
+)
+def testIsUnitTestFileUnknownValueWithScriptTag_whenRuntimePath_returnsFalse(
+    path: str,
+) -> None:
+    """Runtime files remain reportable."""
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is False
+    )
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenOtherRule_returnsFalse() -> None:
+    """Only unknown-value-with-script-tag is suppressed inside a test file."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(
+        path,
+        check_id="javascript.lang.security.audit.detect-eval-with-expression.eval",
+    )
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is False
+    )
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _unknown_value_with_script_tag_vulnerability(
+        "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    )
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, "")
+        is False
+    )
+
+
+def testIsUnitTestFileUnknownValueWithScriptTag_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_unit_test_file_unknown_value_with_script_tag(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenUnknownValueWithScriptTagInTestFile_suppressesFinding() -> (
+    None
+):
+    """The reported Jest unit-test fixture is suppressed end to end."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    json_output = {
+        "results": [_unknown_value_with_script_tag_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenFileScanTestFile_suppressesFinding() -> None:
+    """A file scan carries the test-file path on the top-level json output."""
+    path = "src/renderContent.test.ts"
+    json_output = {
+        "path": path,
+        "results": [_unknown_value_with_script_tag_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenUnknownValueWithScriptTagInRuntimeFile_keepsFinding() -> None:
+    """The same rule in runtime code stays reported."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.ts"
+    json_output = {
+        "results": [_unknown_value_with_script_tag_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Unknown Value With Script Tag"
+
+
+def testParseResults_whenOtherRuleInTestFile_keepsFinding() -> None:
+    """Another rule in a test file stays reported."""
+    path = "grafana/public/app/plugins/panel/text/v2/renderContent.test.ts"
+    vulnerability = _unknown_value_with_script_tag_vulnerability(
+        path,
+        check_id="javascript.lang.security.audit.detect-eval-with-expression.eval",
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+
+
+NON_LITERAL_IMPORT_CHECK_ID = (
+    "python.lang.security.audit.non-literal-import.non-literal-import"
+)
+NON_LITERAL_IMPORT_CALL = (
+    'importlib.import_module(f"steps.{path.parent.name}.{path.stem}")'
+)
+
+
+def _non_literal_import_vulnerability(
+    call: str = NON_LITERAL_IMPORT_CALL,
+    *,
+    check_id: str = NON_LITERAL_IMPORT_CHECK_ID,
+    path: str | None = "indonesia/deploy.py",
+) -> dict[str, Any]:
+    """Build a semgrep non-literal-import finding for the given call source."""
+    prefix = "            module = "
+    lines = f"{prefix}{call}"
+    start_col = len(prefix.encode("utf-8")) + 1
+    end_col = start_col + len(call.encode("utf-8"))
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 229, "col": start_col},
+        "end": {"line": 229, "col": end_col},
+        "extra": {
+            "message": (
+                "Untrusted user input in `importlib.import_module()` function "
+                "allows an attacker to load arbitrary code. Avoid dynamic values "
+                "in `importlib.import_module()` or use a whitelist to prevent "
+                "running untrusted code."
+            ),
+            "lines": lines,
+            "metavars": {
+                "$NAME": {
+                    "start": {"line": 229, "col": start_col + 24},
+                    "end": {"line": 229, "col": end_col - 1},
+                    "abstract_content": 'f"steps.path.parent.name.path.stem"',
+                }
+            },
+            "metadata": {
+                "technology": ["python"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsLocalPathModuleNonLiteralImport_whenTicketSnippet_returnsTrue() -> None:
+    """The reported local step loader module name is suppressed."""
+    vulnerability = _non_literal_import_vulnerability()
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is True
+
+
+def testIsLocalPathModuleNonLiteralImport_whenStepPathVariable_returnsTrue() -> None:
+    """Any single path variable's parent name and stem form the local path."""
+    vulnerability = _non_literal_import_vulnerability(
+        'importlib.import_module(f"steps.{step_path.parent.name}.{step_path.stem}")'
+    )
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is True
+
+
+def testIsLocalPathModuleNonLiteralImport_whenMultilineCall_returnsTrue() -> None:
+    """A multiline local step loader call is still suppressed."""
+    lines = (
+        "            module = importlib.import_module(\n"
+        '                f"steps.{path.parent.name}.{path.stem}"\n'
+        "            )"
+    )
+    vulnerability = _non_literal_import_vulnerability()
+    vulnerability["end"] = {"line": 231, "col": 14}
+    vulnerability["extra"]["lines"] = lines
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'importlib.import_module(f"plugins.{name}")',
+        "importlib.import_module(user_input)",
+        'importlib.import_module(f"steps.{path.stem}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{user_input}")',
+        'importlib.import_module(f"steps.{path.parent}.{path.stem}")',
+        'importlib.import_module(f"steps/{path.parent.name}/{path.stem}")',
+        'importlib.import_module("steps." + f"{path.parent.name}.{path.stem}")',
+        'importlib.import_module(f"steps.{other.parent.name}.{path.stem}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem}", "steps")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem}", package="steps")',
+        'importlib.import_module(f"steps.{Path(fname).parent.name}.{path.stem}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem!r}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem:>4}")',
+        'importlib.import_module("{}.{}".format(path.parent.name, path.stem))',
+        'importlib.import_module(name=f"steps.{path.parent.name}.{path.stem}")',
+        'import_module(f"steps.{path.parent.name}.{path.stem}")',
+    ],
+)
+def testIsLocalPathModuleNonLiteralImport_whenDynamicImport_returnsFalse(
+    call: str,
+) -> None:
+    """Genuine dynamic imports are still reported."""
+    vulnerability = _non_literal_import_vulnerability(call)
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+def testIsLocalPathModuleNonLiteralImport_whenOtherRule_returnsFalse() -> None:
+    """Only the non-literal-import rule is suppressed."""
+    vulnerability = _non_literal_import_vulnerability(
+        check_id="python.lang.security.audit.non-literal-require.non-literal-require"
+    )
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+def testIsLocalPathModuleNonLiteralImport_whenBoundsMissing_returnsFalse() -> None:
+    """Missing match bounds cannot establish the local path shape."""
+    vulnerability = _non_literal_import_vulnerability()
+    vulnerability.pop("end")
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+def testParseResults_whenLocalPathModule_emitsNoVulnerability() -> None:
+    """The exact local step loader finding is not reported."""
+    json_output = {
+        "path": "indonesia/deploy.py",
+        "results": [_non_literal_import_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenDynamicImportNonLiteral_keepsFinding() -> None:
+    """A genuine dynamic import is still reported."""
+    json_output = {
+        "path": "indonesia/deploy.py",
+        "results": [
+            _non_literal_import_vulnerability(
+                'importlib.import_module(f"plugins.{plugin_name}")'
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Non Literal Import"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "importlib.import_module(",
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem}")\x00',
+        (
+            "importlib.import_module("
+            + "(" * 2000
+            + 'f"steps.{path.parent.name}.{path.stem}"'
+            + ")" * 2000
+            + ")"
+        ),
+    ],
+)
+def testIsLocalPathModuleNonLiteralImport_whenUnparseableSource_returnsFalse(
+    source: str,
+) -> None:
+    """Malformed, null-byte or deeply nested source declines suppression safely."""
+    vulnerability = _non_literal_import_vulnerability()
+    vulnerability["extra"]["lines"] = source
+    vulnerability["start"] = {"line": 229, "col": 1}
+    vulnerability["end"] = {"line": 229, "col": len(source.encode("utf-8")) + 1}
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsLocalPathModuleNonLiteralImport_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    monkeypatch.setattr(ast, "parse", raising_parse)
+    vulnerability = _non_literal_import_vulnerability()
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
 EXTENDS_CUSTOM_EXPRESSION_CHECK_ID = (
     "python.django.security.audit.extends-custom-expression.extends-custom-expression"
 )

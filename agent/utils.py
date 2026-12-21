@@ -178,6 +178,18 @@ _FIREBASE_IID_SDK_PATH_PATTERN = re.compile(r"(?:^|/)com/google/firebase/iid/")
 _OBJECT_DESERIALIZATION_RULE = "object-deserialization"
 _GOOGLE_PLAY_SERVICES_PATH_PATTERN = re.compile(r"(?:^|/)com/google/android/gms/")
 
+# The upstream unknown-value-with-script-tag rule is a heuristic that flags a
+# variable assigned from a call and later placed in a string containing
+# `<script>`. In a JavaScript/TypeScript unit-test file (a Jest `*.test.ts` or
+# `*.spec.ts` file, or any file under `__tests__/`) that variable is test
+# fixture data, not code executed with attacker-controlled input in production.
+# Only that rule inside test-file paths is suppressed; the same rule in runtime
+# code and every other rule stay reportable.
+_UNKNOWN_VALUE_WITH_SCRIPT_TAG_RULE = "unknown-value-with-script-tag"
+_JAVASCRIPT_TEST_FILE_PATH_PATTERN = re.compile(
+    r"(?:\.(?:test|spec)\.[cm]?[jt]sx?$)|(?:^|/)(?:__tests__|__test__)/"
+)
+
 # The upstream insecure-file-permissions rule flags any group/other execute
 # bit, including the conventional 0755 of an executable script or shim. Its
 # suggested 0644 mode is equally world-readable, so for a file meant to be
@@ -343,6 +355,40 @@ _TEMPLATE_EXPLICIT_UNESCAPE_RULE = "template-explicit-unescape"
 _PUG_TAG_NAME_PATTERN = re.compile(r"\w(?:[-:\w]*\w)?")
 _PUG_CLASS_ID_TOKEN_PATTERN = re.compile(r"[\w-]+")
 
+# The upstream non-literal-import rule flags any importlib.import_module($NAME)
+# whose module name is not a string literal, assuming it is attacker-controlled.
+# A local step/plugin loader builds the module name from a fixed package prefix
+# and the filesystem path of a local file, such as
+# `f"steps.{path.parent.name}.{path.stem}"`; those path components identify a
+# module shipped in the scanned repository, not user input. Only the
+# non-literal-import rule, only a single-argument importlib.import_module() call
+# whose argument is an f-string of dotted package literals plus the parent
+# directory name and stem of one path variable, is suppressed; bare variables,
+# arbitrary expressions and every other rule stay reportable.
+_NON_LITERAL_IMPORT_RULE = "non-literal-import"
+_MODULE_PACKAGE_PREFIX_PATTERN = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.$"
+)
+_MODULE_PATH_SEPARATOR_PATTERN = re.compile(r"^(?:\.[A-Za-z_][A-Za-z0-9_]*)+\.?$|^\.$")
+
+# The upstream Django rule `no-csrf-exempt` flags any view decorated with
+# `@csrf_exempt`. A SAML Assertion Consumer Service endpoint must be
+# CSRF-exempt: the identity provider POSTs a signed `SAMLResponse` without an
+# authenticated session or CSRF token, and the view validates it through the
+# SAML library (`process_response` and identity-provider validation). Only the
+# no-csrf-exempt rule, only an ACS-named view, and only when its body processes
+# and validates a SAML response are suppressed; every other CSRF-exempt view and
+# every other rule stay reportable.
+_NO_CSRF_EXEMPT_RULE = "no-csrf-exempt"
+_SAML_ACS_FUNCTION_NAME_PATTERN = re.compile(r"(?:^|_)acs(?:_|$)", re.IGNORECASE)
+_SAML_RESPONSE_PROCESSING_PATTERN = re.compile(r"\bprocess_response\s*\(")
+_SAML_RESPONSE_VALIDATION_PATTERN = re.compile(
+    r"\b(?:OneLogin_Saml2_Auth|SAMLResponse|_is_identity_provider_valid)\b"
+)
+_SAML_ACS_DEFINITION_PATTERN = re.compile(
+    r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE
+)
+
 # The upstream Django rule `extends-custom-expression` flags every class that
 # extends a Django expression type, regardless of whether the subclass adds any
 # SQL of its own. A plain `Func` wrapper that only declares a constant SQL
@@ -354,6 +400,7 @@ _EXTENDS_CUSTOM_EXPRESSION_RULE = "extends-custom-expression"
 _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1038,6 +1085,27 @@ def is_google_play_services_object_deserialization(
     return _GOOGLE_PLAY_SERVICES_PATH_PATTERN.search(path) is not None
 
 
+def is_unit_test_file_unknown_value_with_script_tag(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress an unknown-value-with-script-tag finding in a unit-test file.
+
+    The upstream rule is a heuristic that flags a variable assigned from a
+    function call and later used in a string containing ``<script>``. In a
+    JavaScript/TypeScript unit-test file (``*.test.*``/``*.spec.*`` or a file
+    under ``__tests__/``) that value is test fixture data, not runtime code
+    reachable with attacker-controlled input. Only the
+    unknown-value-with-script-tag rule inside such a test path is suppressed;
+    runtime code and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _UNKNOWN_VALUE_WITH_SCRIPT_TAG_RULE
+    ):
+        return False
+    return _JAVASCRIPT_TEST_FILE_PATH_PATTERN.search(path) is not None
+
+
 def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
     """Suppress a weak-rsa finding inside the bundled Firebase IID SDK.
 
@@ -1691,6 +1759,149 @@ def is_javascript_inequality_template_explicit_unescape(
     return _is_pug_explicit_unescape_operator(source, operator_index) is False
 
 
+def _path_component_kind(expression: ast.expr) -> tuple[str, str] | None:
+    """Classify a pathlib path component expression used in a module name."""
+    if not isinstance(expression, ast.Attribute):
+        return None
+    if expression.attr == "stem":
+        if isinstance(expression.value, ast.Name):
+            return expression.value.id, "stem"
+        return None
+    if expression.attr != "name":
+        return None
+    base = expression.value
+    parent_count = 0
+    while isinstance(base, ast.Attribute) and base.attr == "parent":
+        parent_count += 1
+        base = base.value
+    if parent_count == 0 or not isinstance(base, ast.Name):
+        return None
+    return base.id, "parent.name"
+
+
+def _is_local_path_module_fstring(node: ast.expr) -> bool:
+    """Return whether an f-string builds a module name from one file path."""
+    if not isinstance(node, ast.JoinedStr) or len(node.values) < 3:
+        return False
+    constants: list[str] = []
+    roots: set[str] = set()
+    kinds: set[str] = set()
+    for value in node.values:
+        if isinstance(value, ast.Constant):
+            if not isinstance(value.value, str) or value.value == "":
+                return False
+            constants.append(value.value)
+            continue
+        if not isinstance(value, ast.FormattedValue):
+            return False
+        if value.format_spec is not None or value.conversion != -1:
+            return False
+        component = _path_component_kind(value.value)
+        if component is None:
+            return False
+        root, kind = component
+        roots.add(root)
+        kinds.add(kind)
+    if len(roots) != 1 or kinds != {"parent.name", "stem"}:
+        return False
+    if len(constants) < 2:
+        return False
+    if _MODULE_PACKAGE_PREFIX_PATTERN.fullmatch(constants[0]) is None:
+        return False
+    return all(
+        _MODULE_PATH_SEPARATOR_PATTERN.fullmatch(constant) is not None
+        for constant in constants[1:]
+    )
+
+
+def is_local_path_module_non_literal_import(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a non-literal-import finding loading a local path-built module.
+
+    The upstream rule flags any ``importlib.import_module($NAME)`` whose module
+    name is not a string literal, assuming the name is untrusted input. A local
+    step/plugin loader instead derives the module name from a fixed package
+    prefix and a scanned repository file's own path, such as
+    ``f"steps.{path.parent.name}.{path.stem}"``; those path components are not
+    attacker-controlled. Only the non-literal-import rule, and only a
+    single-argument ``importlib.import_module()`` call whose f-string argument
+    contains dotted package literal segments plus the parent directory name and
+    stem of the same path variable, is suppressed. Bare variables, arbitrary
+    expressions and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _NON_LITERAL_IMPORT_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    try:
+        call = ast.parse(textwrap.dedent(source).strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    if not isinstance(call, ast.Call) or len(call.args) != 1 or call.keywords:
+        return False
+    function = call.func
+    if (
+        not isinstance(function, ast.Attribute)
+        or not isinstance(function.value, ast.Name)
+        or function.value.id != "importlib"
+        or function.attr != "import_module"
+    ):
+        return False
+    return _is_local_path_module_fstring(call.args[0])
+
+
+def _no_csrf_exempt_function_name(
+    vulnerability: dict[str, Any], lines: str
+) -> str | None:
+    """Return the decorated function name of a no-csrf-exempt finding."""
+    extra = vulnerability.get("extra")
+    metavars = extra.get("metavars") if isinstance(extra, dict) else None
+    if isinstance(metavars, dict):
+        function_metavar = metavars.get("$R")
+        if isinstance(function_metavar, dict):
+            abstract_content = function_metavar.get("abstract_content")
+            if isinstance(abstract_content, str) and abstract_content.strip() != "":
+                return abstract_content.strip()
+    match = _SAML_ACS_DEFINITION_PATTERN.search(lines)
+    return match.group(1) if match is not None else None
+
+
+def is_saml_acs_no_csrf_exempt(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a no-csrf-exempt finding on a SAML Assertion Consumer Service.
+
+    The upstream rule flags any view decorated with `@csrf_exempt`. A SAML ACS
+    endpoint legitimately needs that exemption: the identity provider POSTs a
+    signed `SAMLResponse` without a user session or CSRF token, and the view
+    processes and validates it through the SAML library. Only the no-csrf-exempt
+    rule, only an ACS-named view, and only when its matched body calls
+    `process_response` together with SAML response or identity-provider
+    validation code are suppressed. Other CSRF-exempt views and every other
+    rule stay reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _NO_CSRF_EXEMPT_RULE:
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str) or lines.strip() == "":
+        return False
+    function_name = _no_csrf_exempt_function_name(vulnerability, lines)
+    if (
+        function_name is None
+        or _SAML_ACS_FUNCTION_NAME_PATTERN.search(function_name) is None
+    ):
+        return False
+    if _SAML_RESPONSE_PROCESSING_PATTERN.search(lines) is None:
+        return False
+    return _SAML_RESPONSE_VALIDATION_PATTERN.search(lines) is not None
+
+
 def _static_func_expression_class(lines: str) -> ast.ClassDef | None:
     """Parse matched source for a plain class whose sole base is `Func`."""
     try:
@@ -1852,6 +2063,10 @@ def parse_results(
             vulnerability, vulnerability_path or ""
         ):
             continue
+        if is_unit_test_file_unknown_value_with_script_tag(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
         if is_firebase_iid_weak_rsa(vulnerability, vulnerability_path or ""):
             continue
         if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
@@ -1871,6 +2086,10 @@ def parse_results(
         if is_canonical_link_missing_integrity(vulnerability):
             continue
         if is_javascript_inequality_template_explicit_unescape(vulnerability):
+            continue
+        if is_local_path_module_non_literal_import(vulnerability):
+            continue
+        if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
             continue
