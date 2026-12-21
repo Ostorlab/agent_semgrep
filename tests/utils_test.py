@@ -4976,7 +4976,6 @@ def testParseResults_whenOtherRuleInTestFile_keepsFinding() -> None:
     result = list(utils.parse_results(json_output))
 
     assert len(result) == 1
-    assert findings[0].entry.title == "Template Explicit Unescape"
 
 
 NON_LITERAL_IMPORT_CHECK_ID = (

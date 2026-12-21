@@ -1841,6 +1841,7 @@ def is_local_path_module_non_literal_import(
         return False
     return _is_local_path_module_fstring(call.args[0])
 
+
 def _no_csrf_exempt_function_name(
     vulnerability: dict[str, Any], lines: str
 ) -> str | None:
