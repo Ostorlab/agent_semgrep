@@ -5153,6 +5153,8 @@ def testIsLocalPathModuleNonLiteralImport_whenUnparseableSource_returnsFalse(
     """Malformed, null-byte or deeply nested source declines suppression safely."""
     vulnerability = _non_literal_import_vulnerability()
     vulnerability["extra"]["lines"] = source
+    vulnerability["start"] = {"line": 229, "col": 1}
+    vulnerability["end"] = {"line": 229, "col": len(source.encode("utf-8")) + 1}
 
     assert utils.is_local_path_module_non_literal_import(vulnerability) is False
 
