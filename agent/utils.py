@@ -343,6 +343,22 @@ _TEMPLATE_EXPLICIT_UNESCAPE_RULE = "template-explicit-unescape"
 _PUG_TAG_NAME_PATTERN = re.compile(r"\w(?:[-:\w]*\w)?")
 _PUG_CLASS_ID_TOKEN_PATTERN = re.compile(r"[\w-]+")
 
+# The upstream non-literal-import rule flags any importlib.import_module($NAME)
+# whose module name is not a string literal, assuming it is attacker-controlled.
+# A local step/plugin loader builds the module name from a fixed package prefix
+# and the filesystem path of a local file, such as
+# `f"steps.{path.parent.name}.{path.stem}"`; those path components identify a
+# module shipped in the scanned repository, not user input. Only the
+# non-literal-import rule, only a single-argument importlib.import_module() call
+# whose argument is an f-string of dotted package literals plus the parent
+# directory name and stem of one path variable, is suppressed; bare variables,
+# arbitrary expressions and every other rule stay reportable.
+_NON_LITERAL_IMPORT_RULE = "non-literal-import"
+_MODULE_PACKAGE_PREFIX_PATTERN = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.$"
+)
+_MODULE_PATH_SEPARATOR_PATTERN = re.compile(r"^(?:\.[A-Za-z_][A-Za-z0-9_]*)+\.?$|^\.$")
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1679,6 +1695,102 @@ def is_javascript_inequality_template_explicit_unescape(
     return _is_pug_explicit_unescape_operator(source, operator_index) is False
 
 
+def _path_component_kind(expression: ast.expr) -> tuple[str, str] | None:
+    """Classify a pathlib path component expression used in a module name."""
+    if not isinstance(expression, ast.Attribute):
+        return None
+    if expression.attr == "stem":
+        if isinstance(expression.value, ast.Name):
+            return expression.value.id, "stem"
+        return None
+    if expression.attr != "name":
+        return None
+    base = expression.value
+    parent_count = 0
+    while isinstance(base, ast.Attribute) and base.attr == "parent":
+        parent_count += 1
+        base = base.value
+    if parent_count == 0 or not isinstance(base, ast.Name):
+        return None
+    return base.id, "parent.name"
+
+
+def _is_local_path_module_fstring(node: ast.expr) -> bool:
+    """Return whether an f-string builds a module name from one file path."""
+    if not isinstance(node, ast.JoinedStr) or len(node.values) < 3:
+        return False
+    constants: list[str] = []
+    roots: set[str] = set()
+    kinds: set[str] = set()
+    for value in node.values:
+        if isinstance(value, ast.Constant):
+            if not isinstance(value.value, str) or value.value == "":
+                return False
+            constants.append(value.value)
+            continue
+        if not isinstance(value, ast.FormattedValue):
+            return False
+        if value.format_spec is not None or value.conversion != -1:
+            return False
+        component = _path_component_kind(value.value)
+        if component is None:
+            return False
+        root, kind = component
+        roots.add(root)
+        kinds.add(kind)
+    if len(roots) != 1 or kinds != {"parent.name", "stem"}:
+        return False
+    if len(constants) < 2:
+        return False
+    if _MODULE_PACKAGE_PREFIX_PATTERN.fullmatch(constants[0]) is None:
+        return False
+    return all(
+        _MODULE_PATH_SEPARATOR_PATTERN.fullmatch(constant) is not None
+        for constant in constants[1:]
+    )
+
+
+def is_local_path_module_non_literal_import(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a non-literal-import finding loading a local path-built module.
+
+    The upstream rule flags any ``importlib.import_module($NAME)`` whose module
+    name is not a string literal, assuming the name is untrusted input. A local
+    step/plugin loader instead derives the module name from a fixed package
+    prefix and a scanned repository file's own path, such as
+    ``f"steps.{path.parent.name}.{path.stem}"``; those path components are not
+    attacker-controlled. Only the non-literal-import rule, and only a
+    single-argument ``importlib.import_module()`` call whose f-string argument
+    contains dotted package literal segments plus the parent directory name and
+    stem of the same path variable, is suppressed. Bare variables, arbitrary
+    expressions and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _NON_LITERAL_IMPORT_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    try:
+        call = ast.parse(textwrap.dedent(source).strip(), mode="eval").body
+    except SyntaxError:
+        return False
+    if not isinstance(call, ast.Call) or len(call.args) != 1 or call.keywords:
+        return False
+    function = call.func
+    if (
+        not isinstance(function, ast.Attribute)
+        or not isinstance(function.value, ast.Name)
+        or function.value.id != "importlib"
+        or function.attr != "import_module"
+    ):
+        return False
+    return _is_local_path_module_fstring(call.args[0])
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1778,6 +1890,8 @@ def parse_results(
         if is_canonical_link_missing_integrity(vulnerability):
             continue
         if is_javascript_inequality_template_explicit_unescape(vulnerability):
+            continue
+        if is_local_path_module_non_literal_import(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue

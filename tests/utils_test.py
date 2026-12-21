@@ -4621,3 +4621,158 @@ def testParseResults_whenPugExplicitUnescape_keepsFinding(
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Template Explicit Unescape"
+
+
+NON_LITERAL_IMPORT_CHECK_ID = (
+    "python.lang.security.audit.non-literal-import.non-literal-import"
+)
+NON_LITERAL_IMPORT_CALL = (
+    'importlib.import_module(f"steps.{path.parent.name}.{path.stem}")'
+)
+
+
+def _non_literal_import_vulnerability(
+    call: str = NON_LITERAL_IMPORT_CALL,
+    *,
+    check_id: str = NON_LITERAL_IMPORT_CHECK_ID,
+    path: str | None = "indonesia/deploy.py",
+) -> dict[str, Any]:
+    """Build a semgrep non-literal-import finding for the given call source."""
+    prefix = "            module = "
+    lines = f"{prefix}{call}"
+    start_col = len(prefix.encode("utf-8")) + 1
+    end_col = start_col + len(call.encode("utf-8"))
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 229, "col": start_col},
+        "end": {"line": 229, "col": end_col},
+        "extra": {
+            "message": (
+                "Untrusted user input in `importlib.import_module()` function "
+                "allows an attacker to load arbitrary code. Avoid dynamic values "
+                "in `importlib.import_module()` or use a whitelist to prevent "
+                "running untrusted code."
+            ),
+            "lines": lines,
+            "metavars": {
+                "$NAME": {
+                    "start": {"line": 229, "col": start_col + 24},
+                    "end": {"line": 229, "col": end_col - 1},
+                    "abstract_content": 'f"steps.path.parent.name.path.stem"',
+                }
+            },
+            "metadata": {
+                "technology": ["python"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsLocalPathModuleNonLiteralImport_whenTicketSnippet_returnsTrue() -> None:
+    """The reported local step loader module name is suppressed."""
+    vulnerability = _non_literal_import_vulnerability()
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is True
+
+
+def testIsLocalPathModuleNonLiteralImport_whenStepPathVariable_returnsTrue() -> None:
+    """Any single path variable's parent name and stem form the local path."""
+    vulnerability = _non_literal_import_vulnerability(
+        'importlib.import_module(f"steps.{step_path.parent.name}.{step_path.stem}")'
+    )
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is True
+
+
+def testIsLocalPathModuleNonLiteralImport_whenMultilineCall_returnsTrue() -> None:
+    """A multiline local step loader call is still suppressed."""
+    lines = (
+        "            module = importlib.import_module(\n"
+        '                f"steps.{path.parent.name}.{path.stem}"\n'
+        "            )"
+    )
+    vulnerability = _non_literal_import_vulnerability()
+    vulnerability["end"] = {"line": 231, "col": 14}
+    vulnerability["extra"]["lines"] = lines
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'importlib.import_module(f"plugins.{name}")',
+        "importlib.import_module(user_input)",
+        'importlib.import_module(f"steps.{path.stem}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{user_input}")',
+        'importlib.import_module(f"steps.{path.parent}.{path.stem}")',
+        'importlib.import_module(f"steps/{path.parent.name}/{path.stem}")',
+        'importlib.import_module("steps." + f"{path.parent.name}.{path.stem}")',
+        'importlib.import_module(f"steps.{other.parent.name}.{path.stem}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem}", "steps")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem}", package="steps")',
+        'importlib.import_module(f"steps.{Path(fname).parent.name}.{path.stem}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem!r}")',
+        'importlib.import_module(f"steps.{path.parent.name}.{path.stem:>4}")',
+        'importlib.import_module("{}.{}".format(path.parent.name, path.stem))',
+        'importlib.import_module(name=f"steps.{path.parent.name}.{path.stem}")',
+        'import_module(f"steps.{path.parent.name}.{path.stem}")',
+    ],
+)
+def testIsLocalPathModuleNonLiteralImport_whenDynamicImport_returnsFalse(
+    call: str,
+) -> None:
+    """Genuine dynamic imports are still reported."""
+    vulnerability = _non_literal_import_vulnerability(call)
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+def testIsLocalPathModuleNonLiteralImport_whenOtherRule_returnsFalse() -> None:
+    """Only the non-literal-import rule is suppressed."""
+    vulnerability = _non_literal_import_vulnerability(
+        check_id="python.lang.security.audit.non-literal-require.non-literal-require"
+    )
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+def testIsLocalPathModuleNonLiteralImport_whenBoundsMissing_returnsFalse() -> None:
+    """Missing match bounds cannot establish the local path shape."""
+    vulnerability = _non_literal_import_vulnerability()
+    vulnerability.pop("end")
+
+    assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+def testParseResults_whenLocalPathModule_emitsNoVulnerability() -> None:
+    """The exact local step loader finding is not reported."""
+    json_output = {
+        "path": "indonesia/deploy.py",
+        "results": [_non_literal_import_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenDynamicImportNonLiteral_keepsFinding() -> None:
+    """A genuine dynamic import is still reported."""
+    json_output = {
+        "path": "indonesia/deploy.py",
+        "results": [
+            _non_literal_import_vulnerability(
+                'importlib.import_module(f"plugins.{plugin_name}")'
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Non Literal Import"
