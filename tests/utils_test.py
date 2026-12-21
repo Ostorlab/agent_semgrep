@@ -5175,3 +5175,295 @@ def testIsLocalPathModuleNonLiteralImport_whenAstParseRaises_returnsFalse(
     vulnerability = _non_literal_import_vulnerability()
 
     assert utils.is_local_path_module_non_literal_import(vulnerability) is False
+
+
+EXTENDS_CUSTOM_EXPRESSION_CHECK_ID = (
+    "python.django.security.audit.extends-custom-expression.extends-custom-expression"
+)
+BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES = (
+    "class _BTrim(db_models.Func):\n"
+    '    function = "BTRIM"\n'
+    "    output_field = db_models.TextField()"
+)
+CUSTOM_AS_SQL_EXPRESSION_LINES = (
+    "class _UnsafeExpression(db_models.Func):\n"
+    '    function = "LOWER"\n'
+    "    output_field = db_models.TextField()\n"
+    "\n"
+    "    def as_sql(self, compiler, connection):\n"
+    '        return f"LOWER({self.source})", []'
+)
+CUSTOM_TEMPLATE_EXPRESSION_LINES = (
+    "class SHA256Hex(models.Func):\n"
+    '    function = "encode"\n'
+    "    template = (\n"
+    "        \"%(function)s(sha256(%(expressions)s::bytea), 'hex')\"\n"
+    "    )\n"
+    "    output_field = models.CharField(max_length=64)"
+)
+
+
+def _extends_custom_expression_vulnerability(
+    lines: str,
+    *,
+    check_id: str = EXTENDS_CUSTOM_EXPRESSION_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an extends-custom-expression finding for the given class source."""
+    source_lines = lines.splitlines() or [""]
+    return {
+        "check_id": check_id,
+        "start": {"line": 33, "col": 1},
+        "end": {
+            "line": 32 + len(source_lines),
+            "col": len(source_lines[-1].encode("utf-8")) + 1,
+        },
+        "path": "reporting_engine/scanstore/schemas/tree_order.py",
+        "extra": {
+            "message": (
+                "Found extension of custom expression: _BTrim. Extending "
+                "expressions in this way could inadvertently lead to a SQL "
+                "injection vulnerability, which can result in attackers "
+                "exfiltrating sensitive data. Instead, ensure no user input "
+                "enters this function or that user input is properly sanitized."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES,
+        (
+            "class _RegexpReplace(db_models.Func):\n"
+            '    function = "REGEXP_REPLACE"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _Now(db_models.Func):\n"
+            '    function = "NOW"\n'
+            "    output_field = db_models.DateTimeField()"
+        ),
+        (
+            "class _Documented(db_models.Func):\n"
+            '    """Static SQL function wrapper."""\n'
+            '    function = "pg_catalog.btrim"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "    class _Nested(db_models.Func):\n"
+            '        function = "BTRIM"\n'
+            "        output_field = db_models.TextField()"
+        ),
+        (
+            "class _PlainFunc(Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+    ],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenStaticWrapper_returnsTrue(
+    lines: str,
+) -> None:
+    """A plain Func wrapper with a literal function name is not an SQL sink."""
+    vulnerability = _extends_custom_expression_vulnerability(lines)
+
+    assert utils.is_static_sql_function_extends_custom_expression(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        CUSTOM_AS_SQL_EXPRESSION_LINES,
+        CUSTOM_TEMPLATE_EXPRESSION_LINES,
+        (
+            "class _DynamicFunction(db_models.Func):\n"
+            "    function = configured_function\n"
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _SqlFragment(db_models.Func):\n"
+            '    function = "BTRIM; DROP TABLE users"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _ExtraAttribute(db_models.Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()\n"
+            "    extra = {'params': user_input}"
+        ),
+        ('class _FunctionOnly(db_models.Func):\n    function = "BTRIM"'),
+        (
+            "class _ExpressionBase(db_models.Expression):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        "class _BTrim(db_models.Func): pass",
+        "class _Broken(db_models.Func)",
+        "x = 1",
+        (
+            "class _BTrimWithMixin(db_models.Func, SqlMixin):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _BTrimMixinFirst(SqlMixin, db_models.Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "@register_expression\n"
+            "class _Decorated(db_models.Func):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _WithMetaclass(db_models.Func, metaclass=ExpressionMeta):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _GenericBase(GenericBase[db_models.Func]):\n"
+            '    function = "BTRIM"\n'
+            "    output_field = db_models.TextField()"
+        ),
+    ],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenCustomSql_returnsFalse(
+    lines: str,
+) -> None:
+    """Classes that can build SQL or are not static Func wrappers stay reported."""
+    vulnerability = _extends_custom_expression_vulnerability(lines)
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )
+
+
+def testIsStaticSqlFunctionExtendsCustomExpression_whenOtherRule_returnsFalse() -> None:
+    """Only the extends-custom-expression rule is suppressed."""
+    vulnerability = _extends_custom_expression_vulnerability(
+        BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES,
+        check_id="python.django.security.audit.custom-expression-as-sql.custom-expression-as-sql",
+    )
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda v: v.pop("extra"), id="missing-extra"),
+        pytest.param(lambda v: v["extra"].pop("lines"), id="missing-lines"),
+        pytest.param(lambda v: v["extra"].__setitem__("lines", None), id="null-lines"),
+    ],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenMetadataMissing_returnsFalse(
+    mutation: Any,
+) -> None:
+    """Missing match lines cannot establish the static wrapper shape."""
+    vulnerability = _extends_custom_expression_vulnerability(
+        BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES
+    )
+    mutation(vulnerability)
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES,
+        (
+            "class _RegexpReplace(db_models.Func):\n"
+            '    function = "REGEXP_REPLACE"\n'
+            "    output_field = db_models.TextField()"
+        ),
+    ],
+)
+def testParseResults_whenStaticSqlFunctionExtendsCustomExpression_suppressesFinding(
+    lines: str,
+) -> None:
+    """The ticket's static Func wrapper finding is not reported."""
+    json_output = {
+        "results": [_extends_custom_expression_vulnerability(lines)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        CUSTOM_AS_SQL_EXPRESSION_LINES,
+        CUSTOM_TEMPLATE_EXPRESSION_LINES,
+    ],
+)
+def testParseResults_whenCustomExpressionBuildsSql_keepsFinding(lines: str) -> None:
+    """Custom SQL-building expression classes remain reported."""
+    json_output = {
+        "results": [_extends_custom_expression_vulnerability(lines)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Extends Custom Expression"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (
+            "class _NullByte(db_models.Func):\n"
+            '    function = "BTRIM"\x00\n'
+            "    output_field = db_models.TextField()"
+        ),
+        (
+            "class _DeeplyNested(db_models.Func):\n"
+            "    function = " + "(" * 2000 + '"BTRIM"' + ")" * 2000
+        ),
+    ],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenUnparseableSource_returnsFalse(
+    lines: str,
+) -> None:
+    """Malformed, null-byte or deeply nested class source declines suppression."""
+    vulnerability = _extends_custom_expression_vulnerability(lines)
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _extends_custom_expression_vulnerability(
+        BTRIM_EXTENDS_CUSTOM_EXPRESSION_LINES
+    )
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert (
+        utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
+    )

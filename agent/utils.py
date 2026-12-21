@@ -389,6 +389,19 @@ _SAML_ACS_DEFINITION_PATTERN = re.compile(
     r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE
 )
 
+# The upstream Django rule `extends-custom-expression` flags every class that
+# extends a Django expression type, regardless of whether the subclass adds any
+# SQL of its own. A plain `Func` wrapper that only declares a constant SQL
+# function name and an output field delegates argument handling to Django's
+# standard parameterized compiler, so it is not an injection sink. Only such
+# static wrappers are suppressed; classes that override `as_sql`, `template` or
+# any other SQL-building behaviour stay reportable.
+_EXTENDS_CUSTOM_EXPRESSION_RULE = "extends-custom-expression"
+_SQL_FUNCTION_NAME_PATTERN = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+)
+
+
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
     "LOW": vulnerability_mixin.RiskRating.LOW,
@@ -1889,6 +1902,87 @@ def is_saml_acs_no_csrf_exempt(vulnerability: dict[str, Any]) -> bool:
     return _SAML_RESPONSE_VALIDATION_PATTERN.search(lines) is not None
 
 
+def _static_func_expression_class(lines: str) -> ast.ClassDef | None:
+    """Parse matched source for a plain class whose sole base is `Func`."""
+    try:
+        module = ast.parse(textwrap.dedent(lines).strip())
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    if len(module.body) != 1 or not isinstance(module.body[0], ast.ClassDef):
+        return None
+    class_def = module.body[0]
+    if class_def.keywords or class_def.decorator_list:
+        return None
+    if len(class_def.bases) != 1:
+        return None
+    base = class_def.bases[0]
+    if not (isinstance(base, ast.Name) and base.id == "Func") and not (
+        isinstance(base, ast.Attribute) and base.attr == "Func"
+    ):
+        return None
+    return class_def
+
+
+def is_static_sql_function_extends_custom_expression(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a custom-expression finding for a static `Func` wrapper.
+
+    The upstream `extends-custom-expression` rule matches any class extending a
+    Django expression type. A plain subclass that directly extends only `Func`
+    (with no other bases, decorators or class keywords) and only sets a literal
+    SQL `function` name and `output_field` does not build SQL itself and accepts
+    no user-controlled SQL text, so it is not an injection sink. Subclasses that
+    define `as_sql`, a custom `template`, another attribute, another base, a
+    decorator, class keywords or a dynamic function name remain reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _EXTENDS_CUSTOM_EXPRESSION_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    lines = extra.get("lines") if isinstance(extra, dict) else None
+    if not isinstance(lines, str):
+        return False
+    class_def = _static_func_expression_class(lines)
+    if class_def is None:
+        return False
+    function_name: str | None = None
+    has_output_field = False
+    for statement in class_def.body:
+        if (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        ):
+            continue
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+        ):
+            target = statement.targets[0].id
+            if target == "function":
+                if function_name is not None:
+                    return False
+                if not (
+                    isinstance(statement.value, ast.Constant)
+                    and isinstance(statement.value.value, str)
+                    and _SQL_FUNCTION_NAME_PATTERN.fullmatch(statement.value.value)
+                ):
+                    return False
+                function_name = statement.value.value
+                continue
+            if target == "output_field":
+                if has_output_field is True:
+                    return False
+                has_output_field = True
+                continue
+        return False
+    return function_name is not None and has_output_field is True
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -1996,6 +2090,8 @@ def parse_results(
         if is_local_path_module_non_literal_import(vulnerability):
             continue
         if is_saml_acs_no_csrf_exempt(vulnerability):
+            continue
+        if is_static_sql_function_extends_custom_expression(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
