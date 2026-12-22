@@ -441,6 +441,10 @@ _GO_CALL_START_PATTERN = re.compile(
     r"([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\("
 )
 _GO_DEFERRED_OR_CONCURRENT_CALL_PATTERN = re.compile(r"\b(?:defer|go)\s+$")
+_GO_ASSIGNMENT_OPERATOR_PATTERN = re.compile(r"(?<![:=!<>+\-*/%&|^])(?::=|=)(?!=)")
+_GO_LEADING_STATEMENT_KEYWORDS_PATTERN = re.compile(
+    r"^(?:(?:if|else|for|switch|case|select|default|go|defer|var|const)\b\s*)+"
+)
 
 
 RISK_RATING_MAPPING = {
@@ -2025,7 +2029,7 @@ def is_static_sql_function_extends_custom_expression(
 
 
 def _strip_go_comments_and_literals(source: str) -> str:
-    """Blank Go comments and string/rune literal contents, keeping delimiters."""
+    """Blank Go comments and string/rune literals by replacing each with a space."""
     result: list[str] = []
     index = 0
     length = len(source)
@@ -2098,6 +2102,26 @@ def _go_call_arguments(source: str, open_paren: int) -> list[str] | None:
             argument_start = index + 1
         index += 1
     return None
+
+
+def _go_assignment_targets_variable(source: str, variable: str) -> bool:
+    """Return whether a Go assignment statement rebinds variable on its LHS."""
+    for match in _GO_ASSIGNMENT_OPERATOR_PATTERN.finditer(source):
+        statement_start = (
+            max(
+                source.rfind("\n", 0, match.start()),
+                source.rfind(";", 0, match.start()),
+                source.rfind("{", 0, match.start()),
+                source.rfind("}", 0, match.start()),
+            )
+            + 1
+        )
+        targets_source = source[statement_start : match.start()].strip()
+        targets_source = _GO_LEADING_STATEMENT_KEYWORDS_PATTERN.sub("", targets_source)
+        targets = [target.strip() for target in targets_source.split(",")]
+        if variable in targets:
+            return True
+    return False
 
 
 def _go_call_receives_variable(source: str, variable: str) -> bool:
@@ -2201,10 +2225,7 @@ def is_helper_populated_go_map_iterate_over_empty_map(
     )
     if between.strip() == "":
         return False
-    if (
-        re.search(rf"(?<![A-Za-z0-9_]){re.escape(variable)}\s*(?::=|=)(?!=)", between)
-        is not None
-    ):
+    if _go_assignment_targets_variable(between, variable):
         return False
     if re.search(rf"\bclear\s*\(\s*{re.escape(variable)}\s*\)", between) is not None:
         return False

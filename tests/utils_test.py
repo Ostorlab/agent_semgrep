@@ -5666,6 +5666,27 @@ def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapNameDiffers_returnsTrue
             "\t}"
         ),
         (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tsettings, err = loadSettings()\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            '\tsettings, ok := m["settings"]\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tother, settings := loadSettings()\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
             'settings := map[string]string{"key": "value"}\n'
             '\tflattenSetting(settings, "", tree)\n'
             "\tfor path := range settings {\n"
