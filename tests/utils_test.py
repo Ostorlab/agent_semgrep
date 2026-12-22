@@ -5467,3 +5467,305 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFal
     assert (
         utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
     )
+
+
+ITERATE_OVER_EMPTY_MAP_CHECK_ID = (
+    "trailofbits.go.iterate-over-empty-map.iterate-over-empty-map"
+)
+ITERATE_OVER_EMPTY_MAP_LINES = (
+    "settings := map[string]string{}\n"
+    '\tflattenSetting(settings, "", tree)\n'
+    "\tfor path := range settings {\n"
+    "\t\tif isNodeLocal(path) {\n"
+    "\t\t\tdelete(settings, path)\n"
+    "\t\t}\n"
+    "\t}"
+)
+
+
+def _iterate_over_empty_map_vulnerability(
+    lines: str = ITERATE_OVER_EMPTY_MAP_LINES,
+    *,
+    map_variable: str | None = "settings",
+    check_id: str = ITERATE_OVER_EMPTY_MAP_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an iterate-over-empty-map finding for the given matched lines."""
+    extra: dict[str, Any] = {
+        "message": (
+            "Iteration over a possibly empty map `settings`. This is likely a "
+            "bug or redundant code"
+        ),
+        "lines": lines,
+        "metadata": {
+            "technology": ["--no-technology--"],
+            "impact": "LOW",
+            "references": [
+                "https://blog.trailofbits.com/2019/11/07/attacking-go-vr-ttps/"
+            ],
+        },
+        "severity": "WARNING",
+    }
+    if map_variable is not None:
+        extra["metavars"] = {
+            "$C": {
+                "start": {"line": 47, "col": 2},
+                "end": {"line": 47, "col": 2 + len(map_variable)},
+                "abstract_content": map_variable,
+            }
+        }
+    return {
+        "check_id": check_id,
+        "path": "mattermost/server/platform/shared/healthcheck/config_settings.go",
+        "start": {"line": 47, "col": 2},
+        "end": {"line": 53, "col": 3},
+        "extra": extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ITERATE_OVER_EMPTY_MAP_LINES,
+        (
+            "settings := make(map[string]string)\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\thelpers.Flatten(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(\n\t\tsettings,\n\t\t"",\n\t\ttree,\n\t)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tpopulate(&settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\twrap(flattenSetting(settings, "", tree))\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+    ],
+)
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenHelperPopulatesMap_returnsTrue(
+    lines: str,
+) -> None:
+    """A helper call receiving the map can populate it by reference."""
+    vulnerability = _iterate_over_empty_map_vulnerability(lines)
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is True
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapNameDiffers_returnsTrue() -> (
+    None
+):
+    """The captured map variable name drives the initialization and loop checks."""
+    lines = (
+        "values := map[string]string{}\n"
+        '\tflattenSetting(values, "", tree)\n'
+        "\tfor key := range values {\n"
+        "\t}"
+    )
+    vulnerability = _iterate_over_empty_map_vulnerability(lines, map_variable="values")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (
+            "settings := map[string]string{}\n"
+            "\tfor path := range settings {\n"
+            "\t\tif isNodeLocal(path) {\n"
+            "\t\t\tdelete(settings, path)\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "other := map[string]string{}\n"
+            '\tflattenSetting(other, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tfor path := range settings {\n"
+            '\t\tflattenSetting(settings, "", tree)\n'
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tdefer flattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tgo flattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tdelete(settings, "key")\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tcount := len(settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tclear(settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tprint(settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\t// flattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tmsg := "flattenSetting(settings, \\"\\", tree)"\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tsettings = map[string]string{}\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            'settings := map[string]string{"key": "value"}\n'
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := make(map[string]string, 10)\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+    ],
+)
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenNotHelperPopulated_returnsFalse(
+    lines: str,
+) -> None:
+    """Empty loops, unrelated calls, modifiers and builtins stay reportable."""
+    vulnerability = _iterate_over_empty_map_vulnerability(lines)
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenOtherRule_returnsFalse() -> None:
+    """Only the iterate-over-empty-map rule is suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability(
+        check_id="trailofbits.go.integer-overflow.integer-overflow"
+    )
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapMetavarMissing_returnsFalse() -> (
+    None
+):
+    """A finding without the captured map variable is never suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability(map_variable=None)
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapMetavarMismatch_returnsFalse() -> (
+    None
+):
+    """The captured map variable must match the initialized and iterated map."""
+    vulnerability = _iterate_over_empty_map_vulnerability(map_variable="other")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenExtraMissing_returnsFalse() -> (
+    None
+):
+    """A finding without extra metadata is never suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability()
+    vulnerability.pop("extra")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenLinesMissing_returnsFalse() -> (
+    None
+):
+    """A finding without matched lines is never suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability()
+    vulnerability["extra"].pop("lines")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testParseResults_whenHelperPopulatesGoMap_suppressesFinding() -> None:
+    """The ticket's helper-populated Go map finding is not reported."""
+    json_output = {
+        "path": "mattermost/server/platform/shared/healthcheck/config_settings.go",
+        "results": [_iterate_over_empty_map_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenGoMapStaysEmpty_keepsFinding() -> None:
+    """A genuinely unpopulated empty map iteration is still reported."""
+    lines = "settings := map[string]string{}\n\tfor path := range settings {\n\t}"
+    json_output = {
+        "path": "mattermost/server/platform/shared/healthcheck/config_settings.go",
+        "results": [_iterate_over_empty_map_vulnerability(lines)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Iterate Over Empty Map"
