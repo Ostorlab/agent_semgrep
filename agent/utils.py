@@ -438,6 +438,51 @@ _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN = re.compile(
     r")$"
 )
 
+# The upstream Trail of Bits Go rule `iterate-over-empty-map` flags a map
+# initialized empty and then iterated with `range`, unless it sees a direct
+# index write, increment, decrement or Unmarshal into the map. Go maps are
+# reference values: passing the map to a helper function (for example
+# `flattenSetting(settings, "", tree)`) lets the callee populate it, so the
+# map is not statically empty at the range loop. Only this rule, and only when
+# the captured map variable is passed as an argument to a non-builtin function
+# call between its empty initialization and the range loop (and not through a
+# deferred or goroutine call), is suppressed.
+_ITERATE_OVER_EMPTY_MAP_RULE = "iterate-over-empty-map"
+_GO_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GO_NON_CALL_KEYWORDS = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "range",
+        "switch",
+        "select",
+        "return",
+        "func",
+        "defer",
+        "go",
+        "var",
+        "const",
+        "type",
+        "struct",
+        "interface",
+        "map",
+        "chan",
+    }
+)
+_GO_NON_MUTATING_MAP_CALLS = frozenset(
+    {"delete", "len", "cap", "clear", "print", "println"}
+)
+_GO_CALL_START_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_$])"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\("
+)
+_GO_DEFERRED_OR_CONCURRENT_CALL_PATTERN = re.compile(r"\b(?:defer|go)\s+$")
+_GO_ASSIGNMENT_OPERATOR_PATTERN = re.compile(r"(?<![:=!<>+\-*/%&|^])(?::=|=)(?!=)")
+_GO_LEADING_STATEMENT_KEYWORDS_PATTERN = re.compile(
+    r"^(?:(?:if|else|for|switch|case|select|default|go|defer|var|const)\b\s*)+"
+)
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -2134,6 +2179,210 @@ def is_non_production_settings_missing_throttle_config(
     return _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN.search(path) is not None
 
 
+def _strip_go_comments_and_literals(source: str) -> str:
+    """Blank Go comments and string/rune literals by replacing each with a space."""
+    result: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        next_char = source[index + 1] if index + 1 < length else ""
+        if char == "/" and next_char == "/":
+            while index < length and source[index] not in "\r\n":
+                index += 1
+            result.append(" ")
+            continue
+        if char == "/" and next_char == "*":
+            index += 2
+            while index < length:
+                if (
+                    source[index] == "*"
+                    and index + 1 < length
+                    and source[index + 1] == "/"
+                ):
+                    index += 2
+                    break
+                if source[index] in "\r\n":
+                    result.append(source[index])
+                index += 1
+            result.append(" ")
+            continue
+        if char in ('"', "'", "`"):
+            quote = char
+            index += 1
+            while index < length:
+                if quote != "`" and source[index] == "\\":
+                    index += 2
+                    continue
+                if source[index] == quote:
+                    index += 1
+                    break
+                if source[index] in "\r\n":
+                    if quote != "`":
+                        break
+                    result.append(source[index])
+                index += 1
+            result.append(" ")
+            continue
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
+def _go_call_arguments(source: str, open_paren: int) -> list[str] | None:
+    """Split the top-level arguments of a Go call whose `(` is at open_paren."""
+    arguments: list[str] = []
+    depth = 0
+    argument_start = open_paren + 1
+    index = open_paren + 1
+    while index < len(source):
+        char = source[index]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                if char != ")":
+                    return None
+                argument = source[argument_start:index]
+                if argument.strip() != "" or arguments:
+                    arguments.append(argument)
+                return arguments
+            depth -= 1
+        elif char == "," and depth == 0:
+            arguments.append(source[argument_start:index])
+            argument_start = index + 1
+        index += 1
+    return None
+
+
+def _go_assignment_targets_variable(source: str, variable: str) -> bool:
+    """Return whether a Go assignment statement rebinds variable on its LHS."""
+    for match in _GO_ASSIGNMENT_OPERATOR_PATTERN.finditer(source):
+        statement_start = (
+            max(
+                source.rfind("\n", 0, match.start()),
+                source.rfind(";", 0, match.start()),
+                source.rfind("{", 0, match.start()),
+                source.rfind("}", 0, match.start()),
+            )
+            + 1
+        )
+        targets_source = source[statement_start : match.start()].strip()
+        targets_source = _GO_LEADING_STATEMENT_KEYWORDS_PATTERN.sub("", targets_source)
+        targets = [target.strip() for target in targets_source.split(",")]
+        if variable in targets:
+            return True
+    return False
+
+
+def _go_call_receives_variable(source: str, variable: str) -> bool:
+    """Return whether a non-builtin Go call takes variable as an argument."""
+    for match in _GO_CALL_START_PATTERN.finditer(source):
+        call_name = re.sub(r"\s+", "", match.group(1))
+        last_name = call_name.split(".")[-1]
+        if (
+            call_name in _GO_NON_CALL_KEYWORDS
+            or last_name in _GO_NON_CALL_KEYWORDS
+            or call_name in _GO_NON_MUTATING_MAP_CALLS
+        ):
+            continue
+        if (
+            _GO_DEFERRED_OR_CONCURRENT_CALL_PATTERN.search(source[: match.start()])
+            is not None
+        ):
+            continue
+        arguments = _go_call_arguments(source, match.end() - 1)
+        if arguments is None:
+            continue
+        for argument in arguments:
+            compact = re.sub(r"\s+", "", argument)
+            if compact in (variable, f"&{variable}"):
+                return True
+    return False
+
+
+def _go_empty_map_initialization_line(
+    source_lines: list[str], variable: str
+) -> int | None:
+    """Return the line index initializing variable as an empty Go map."""
+    pattern = re.compile(
+        rf"^\s*(?:var\s+)?{re.escape(variable)}\s*(?::=|=)\s*"
+        rf"(?:map\s*\[[^\]\n]+\][^{{}}\n]*\{{\s*\}}"
+        rf"|make\s*\(\s*map\s*\[[^\]\n]+\][^,()\n]*\))"
+    )
+    for index, line in enumerate(source_lines):
+        if pattern.match(line) is not None:
+            return index
+    return None
+
+
+def _go_map_range_loop_line(source_lines: list[str], variable: str) -> int | None:
+    """Return the line index of the Go range loop over variable."""
+    pattern = re.compile(rf"^\s*for\b[^\n{{}}]*\brange\s+{re.escape(variable)}\b")
+    for index, line in enumerate(source_lines):
+        if pattern.match(line) is not None:
+            return index
+    return None
+
+
+def is_helper_populated_go_map_iterate_over_empty_map(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an iterate-over-empty-map finding for a helper-populated map.
+
+    The upstream Trail of Bits Go rule flags a map initialized empty and then
+    iterated with `range`, unless it sees direct index writes, increments,
+    decrements or Unmarshal into the map. Go maps are reference values, so
+    passing the map to a helper function lets the callee populate it and the
+    map is no longer statically empty at iteration. Only the
+    iterate-over-empty-map rule, only a matching empty map initialization and
+    range loop over the captured `$C` variable, and only when that variable is
+    passed as an argument to a non-builtin function call before the loop (not
+    through `defer` or `go`) are suppressed; other calls, variable reuse and
+    every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _ITERATE_OVER_EMPTY_MAP_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str) or lines.strip() == "":
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    map_metavar = metavars.get("$C")
+    if not isinstance(map_metavar, dict):
+        return False
+    variable = map_metavar.get("abstract_content")
+    if (
+        not isinstance(variable, str)
+        or _GO_IDENTIFIER_PATTERN.fullmatch(variable) is None
+    ):
+        return False
+    source_lines = lines.splitlines()
+    initialization_line = _go_empty_map_initialization_line(source_lines, variable)
+    if initialization_line is None:
+        return False
+    range_loop_line = _go_map_range_loop_line(source_lines, variable)
+    if range_loop_line is None or range_loop_line <= initialization_line:
+        return False
+    between = _strip_go_comments_and_literals(
+        "\n".join(source_lines[initialization_line + 1 : range_loop_line])
+    )
+    if between.strip() == "":
+        return False
+    if _go_assignment_targets_variable(between, variable):
+        return False
+    if re.search(rf"\bclear\s*\(\s*{re.escape(variable)}\s*\)", between) is not None:
+        return False
+    return _go_call_receives_variable(between, variable)
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2247,6 +2496,8 @@ def parse_results(
         if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
+            continue
+        if is_helper_populated_go_map_iterate_over_empty_map(vulnerability):
             continue
         if is_non_production_settings_missing_throttle_config(
             vulnerability, vulnerability_path or ""
