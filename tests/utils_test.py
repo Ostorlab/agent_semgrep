@@ -6761,3 +6761,228 @@ def testParseResults_whenSiblingPerformanceRule_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Batch Import"
+
+
+UNVERIFIED_SSL_CONTEXT_CHECK_ID = (
+    "python.lang.security.unverified-ssl-context.unverified-ssl-context"
+)
+UNVERIFIED_SSL_CONTEXT_LINES = "    ssl._create_unverified_context()"
+
+
+def _unverified_ssl_context_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = UNVERIFIED_SSL_CONTEXT_CHECK_ID,
+    lines: str = UNVERIFIED_SSL_CONTEXT_LINES,
+) -> dict[str, Any]:
+    """Build an unverified-ssl-context finding for the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 53, "col": 5},
+        "end": {"line": 53, "col": 37},
+        "extra": {
+            "message": (
+                "Unverified SSL context detected. This will permit insecure "
+                "connections without verifying SSL certificates. Use "
+                "'ssl.create_default_context' instead."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["python"],
+                "impact": "MEDIUM",
+                "references": [
+                    "https://docs.python.org/3/library/ssl.html#ssl-security",
+                    (
+                        "https://docs.python.org/3/library/http.client.html"
+                        "#http.client.HTTPSConnection"
+                    ),
+                ],
+            },
+            "fix": "ssl.create_default_context()",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsExampleOrTestScriptUnverifiedSslContext_whenExamplesTestScript_returnsTrue() -> (
+    None
+):
+    """The reported example/test script is not production runtime code."""
+    path = "infra/bus/examples/test.py"
+    vulnerability = _unverified_ssl_context_vulnerability(path)
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/bus/examples/test.py",
+        "/code/ogle_reporting_engine_abc123/infra/bus/examples/test.py",
+        "examples/verify_ssl.py",
+        "example/verify_ssl.py",
+        "tests/test_ssl.py",
+        "test/verify_ssl.py",
+        "infra/bus/test_ssl.py",
+        "infra/bus/ssl_test.py",
+        "infra/bus/test.py",
+        "infra/bus/example.py",
+        "infra/bus/tests.py",
+        "infra/bus/examples.py",
+        "infra/bus/example_ssl.py",
+        "infra/bus/ssl_example.py",
+    ],
+)
+def testIsExampleOrTestScriptUnverifiedSslContext_whenExampleOrTestPath_returnsTrue(
+    path: str,
+) -> None:
+    """Python example and test scripts are suppressed for this rule."""
+    vulnerability = _unverified_ssl_context_vulnerability(path)
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ssl/client.py",
+        "infra/bus/client.py",
+        "infra/bus/examples_old/client.py",
+        "infra/bus/testing/client.py",
+        "infra/bus/testdata/client.py",
+        "infra/bus/contest.py",
+        "infra/bus/latest.py",
+        "infra/bus/attest.py",
+        "infra/bus/examplesomething.py",
+        "infra/bus/test_helper_lib/verify.py",
+    ],
+)
+def testIsExampleOrTestScriptUnverifiedSslContext_whenProductionPath_returnsFalse(
+    path: str,
+) -> None:
+    """Production paths remain reportable."""
+    vulnerability = _unverified_ssl_context_vulnerability(path)
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, path)
+        is False
+    )
+
+
+def testIsExampleOrTestScriptUnverifiedSslContext_whenOtherRule_returnsFalse() -> None:
+    """Only unverified-ssl-context is suppressed inside an example/test path."""
+    path = "infra/bus/examples/test.py"
+    vulnerability = _unverified_ssl_context_vulnerability(
+        path,
+        check_id="python.lang.security.audit.eval.eval",
+    )
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, path)
+        is False
+    )
+
+
+def testIsExampleOrTestScriptUnverifiedSslContext_whenPathMissing_returnsFalse() -> (
+    None
+):
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _unverified_ssl_context_vulnerability("infra/bus/examples/test.py")
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, "")
+        is False
+    )
+
+
+def testIsExampleOrTestScriptUnverifiedSslContext_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    path = "infra/bus/examples/test.py"
+    vulnerability = _unverified_ssl_context_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, path)
+        is False
+    )
+
+
+def testIsExampleOrTestScriptUnverifiedSslContext_whenDefaultContextAssignment_returnsTrue() -> (
+    None
+):
+    """The rule's assignment pattern in an example script is also suppressed."""
+    path = "infra/bus/examples/test.py"
+    vulnerability = _unverified_ssl_context_vulnerability(
+        path,
+        lines=(
+            "    ssl._create_default_https_context = ssl._create_unverified_context"
+        ),
+    )
+
+    assert (
+        utils.is_example_or_test_script_unverified_ssl_context(vulnerability, path)
+        is True
+    )
+
+
+def testParseResults_whenUnverifiedSslContextInExampleScript_suppressesFinding() -> (
+    None
+):
+    """The reported example/test script finding is suppressed end to end."""
+    path = "infra/bus/examples/test.py"
+    json_output = {
+        "results": [_unverified_ssl_context_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenUnverifiedSslContextFileScanExampleScript_suppressesFinding() -> (
+    None
+):
+    """A file scan carries the example script path on the top-level output."""
+    path = "infra/bus/examples/test.py"
+    json_output = {
+        "path": path,
+        "results": [_unverified_ssl_context_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenUnverifiedSslContextInProductionFile_keepsFinding() -> None:
+    """The same rule in production code stays reported."""
+    path = "reporting_engine/ssl/client.py"
+    json_output = {
+        "results": [_unverified_ssl_context_vulnerability(path)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Unverified Ssl Context"
+
+
+def testParseResults_whenOtherRuleInExampleScript_keepsFinding() -> None:
+    """Another rule in an example/test script stays reported."""
+    path = "infra/bus/examples/test.py"
+    vulnerability = _unverified_ssl_context_vulnerability(
+        path,
+        check_id="python.lang.security.audit.eval.eval",
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Eval"

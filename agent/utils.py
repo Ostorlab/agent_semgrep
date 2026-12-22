@@ -188,6 +188,21 @@ _JAVASCRIPT_TEST_FILE_PATH_PATTERN = re.compile(
     r"(?:\.(?:test|spec)\.[cm]?[jt]sx?$)|(?:^|/)(?:__tests__|__test__)/"
 )
 
+# The upstream unverified-ssl-context rule matches every
+# `ssl._create_unverified_context(...)` call and every assignment of
+# `ssl._create_default_https_context` to it. Local example and test scripts
+# (a file under `examples/` or `tests/`, or a `test_*.py`/`*_test.py`/
+# `example*.py`/`*_example.py` module) are not the shipped service's runtime
+# connections, so disabling certificate verification there does not affect
+# production traffic. Only the unverified-ssl-context rule inside such an
+# example or test path is suppressed; production code and every other rule
+# stay reportable.
+_UNVERIFIED_SSL_CONTEXT_RULE = "unverified-ssl-context"
+_PYTHON_TEST_OR_EXAMPLE_PATH_PATTERN = re.compile(
+    r"(?:^|/)(?:examples?|tests?)/"
+    r"|(?:^|/)(?:(?:tests?|examples?)(?:_[^/]*)?|[^/]*_(?:test|example))\.py$"
+)
+
 # The upstream insecure-file-permissions rule flags any group/other execute
 # bit, including the conventional 0755 of an executable script or shim. Its
 # suggested 0644 mode is equally world-readable, so for a file meant to be
@@ -1204,6 +1219,27 @@ def is_unit_test_file_unknown_value_with_script_tag(
     ):
         return False
     return _JAVASCRIPT_TEST_FILE_PATH_PATTERN.search(path) is not None
+
+
+def is_example_or_test_script_unverified_ssl_context(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress an unverified-ssl-context finding in an example or test script.
+
+    The upstream rule matches every ``ssl._create_unverified_context(...)``
+    call and assignment, including in local example and test scripts that are
+    not part of the shipped service's runtime connections. Disabling
+    certificate verification in such a script does not affect production
+    traffic. Only the unverified-ssl-context rule inside a Python example or
+    test path is suppressed; production code and every other rule stay
+    reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _UNVERIFIED_SSL_CONTEXT_RULE
+    ):
+        return False
+    return _PYTHON_TEST_OR_EXAMPLE_PATH_PATTERN.search(path) is not None
 
 
 def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
@@ -2563,6 +2599,10 @@ def parse_results(
         ):
             continue
         if is_unit_test_file_unknown_value_with_script_tag(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_example_or_test_script_unverified_ssl_context(
             vulnerability, vulnerability_path or ""
         ):
             continue
