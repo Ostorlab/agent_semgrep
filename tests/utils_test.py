@@ -5467,3 +5467,237 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFal
     assert (
         utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
     )
+
+
+DETECT_CHILD_PROCESS_CHECK_ID = (
+    "javascript.lang.security.detect-child-process.detect-child-process"
+)
+GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH = (
+    "grafana/packages/grafana-api-clients/src/generator/commands.ts"
+)
+DETECT_CHILD_PROCESS_LINES = (
+    "    execSync(variant.generateCommand, { stdio: 'inherit', cwd: basePath });"
+)
+DETECT_CHILD_PROCESS_RUN_OR_WARN_LINES = "    execSync(command, { cwd });"
+
+
+def _detect_child_process_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = DETECT_CHILD_PROCESS_CHECK_ID,
+    lines: str = DETECT_CHILD_PROCESS_LINES,
+    function_argument: str = "variant",
+    command: str = "variant.generateCommand",
+) -> dict[str, Any]:
+    """Build a semgrep detect-child-process taint finding."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 40, "col": 14},
+        "end": {"line": 40, "col": 14 + len(command)},
+        "extra": {
+            "message": (
+                "Detected calls to child_process from a function argument "
+                f"`{function_argument}`. This could lead to a command injection "
+                "if the input is user controllable. Try to avoid calls to "
+                "child_process, and if it is needed ensure user input is "
+                "correctly sanitized or sandboxed. "
+            ),
+            "lines": lines,
+            "metavars": {
+                "$FUNC": {
+                    "start": {"line": 37, "col": 51},
+                    "end": {"line": 37, "col": 51 + len(function_argument)},
+                    "abstract_content": function_argument,
+                },
+                "$CMD": {
+                    "start": {"line": 40, "col": 14},
+                    "end": {"line": 40, "col": 14 + len(command)},
+                    "abstract_content": command,
+                },
+            },
+            "metadata": {
+                "technology": ["javascript", "typescript"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "ERROR",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenGeneratorCommandsPath_returnsTrue() -> (
+    None
+):
+    """The Grafana API client generator commands file is build-time tooling."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "packages/grafana-api-clients/src/generator/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/commands.ts",
+        "/code/grafana-main-4f26a4c6e42b-clean/packages/grafana-api-clients/src/generator/commands.ts",
+        "grafana-main-4f26a4c6e42b-clean/packages/grafana-api-clients/src/generator/commands.ts",
+    ],
+)
+def testIsBuildTimeCodegenDetectChildProcess_whenGeneratorPathVariant_returnsTrue(
+    path: str,
+) -> None:
+    """Archive and checkout prefixes keep the generator commands path."""
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/packages/grafana-api-clients/src/generator/commands.ts.bak",
+        "grafana/packages/grafana-api-clients/src/generator/commands.js",
+        "grafana/packages/grafana-api-clients/src/generator/commands.test.ts",
+        "grafana/packages/grafana-api-clients/src/generator/generate.ts",
+        "grafana/packages/grafana-api-clients/src/generator/other/commands.ts",
+        "grafana/packages/grafana-api-clients/src/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/command.ts",
+        "grafana/packages/other-package/src/generator/commands.ts",
+        "grafana/public/app/features/commands.ts",
+        "grafana/pkg/services/commands.ts",
+    ],
+)
+def testIsBuildTimeCodegenDetectChildProcess_whenOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Other generator and runtime files remain reportable."""
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenOtherRule_returnsFalse() -> None:
+    """Only detect-child-process is suppressed inside the generator file."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(
+        path,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _detect_child_process_vulnerability(None)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, "") is False
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("lines", "function_argument", "command"),
+    [
+        (DETECT_CHILD_PROCESS_LINES, "variant", "variant.generateCommand"),
+        (DETECT_CHILD_PROCESS_RUN_OR_WARN_LINES, "command", "command"),
+    ],
+)
+def testParseResults_whenBuildTimeCodegenDetectChildProcess_suppressesFinding(
+    lines: str,
+    function_argument: str,
+    command: str,
+) -> None:
+    """The generator's child_process findings are suppressed end to end."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(
+                path,
+                lines=lines,
+                function_argument=function_argument,
+                command=command,
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenFileScanGeneratorCommands_suppressesFinding() -> None:
+    """A file scan carries the generator path on the top-level json output."""
+    json_output = {
+        "path": GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH,
+        "results": [_detect_child_process_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenBareCheckIdInGeneratorCommands_suppressesFinding() -> None:
+    """Local opengrep emits the bare detect-child-process rule id."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(path, check_id="detect-child-process")
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/pkg/services/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/generate.ts",
+    ],
+)
+def testParseResults_whenRuntimeDetectChildProcess_keepsFinding(path: str) -> None:
+    """The same rule in runtime or another generator file stays reported."""
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(
+                path,
+                lines="    execSync(userInput);",
+                function_argument="userInput",
+                command="userInput",
+            )
+        ],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Child Process"
+
+
+def testParseResults_whenOtherRuleInGeneratorCommands_keepsFinding() -> None:
+    """Another rule in the generator commands file stays reported."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(
+        path,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
