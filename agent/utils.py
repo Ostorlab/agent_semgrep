@@ -401,6 +401,23 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
 
+# The upstream Django rule `missing-throttle-config` flags any REST_FRAMEWORK
+# assignment without DEFAULT_THROTTLE_CLASSES/DEFAULT_THROTTLE_RATES. Django
+# settings modules used only for CI, tests or development (`settings_ci.py`,
+# `settings_test.py`, `settings_dev.py` and the equivalent prefixed or split
+# layouts) are never served in production, so a missing default throttle there
+# has no runtime DoS exposure. Only that rule inside a non-production settings
+# module is suppressed; production settings modules and every other rule stay
+# reportable.
+_MISSING_THROTTLE_CONFIG_RULE = "missing-throttle-config"
+_NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN = re.compile(
+    r"(?:^|/)(?:"
+    r"settings_(?:ci|dev|test|testing)\.py"
+    r"|(?:ci|dev|test|testing)_settings\.py"
+    r"|settings/(?:ci|dev|test|testing)\.py"
+    r")$"
+)
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1983,6 +2000,28 @@ def is_static_sql_function_extends_custom_expression(
     return function_name is not None and has_output_field is True
 
 
+def is_non_production_settings_missing_throttle_config(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress a missing-throttle-config finding in non-production settings.
+
+    The upstream Django rule flags any ``REST_FRAMEWORK`` configuration that
+    does not define ``DEFAULT_THROTTLE_RATES``. CI, test and development Django
+    settings modules (``settings_ci.py``, ``settings_test.py``,
+    ``settings_dev.py``, and their prefixed or split-layout equivalents) are
+    never served in production, so a missing default throttle there has no
+    runtime DoS exposure. Only the missing-throttle-config rule inside such a
+    non-production settings module is suppressed; production settings modules
+    and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _MISSING_THROTTLE_CONFIG_RULE
+    ):
+        return False
+    return _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN.search(path) is not None
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2092,6 +2131,10 @@ def parse_results(
         if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
+            continue
+        if is_non_production_settings_missing_throttle_config(
+            vulnerability, vulnerability_path or ""
+        ):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
