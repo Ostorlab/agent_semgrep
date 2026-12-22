@@ -5467,3 +5467,199 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFal
     assert (
         utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
     )
+
+
+DIRECT_USE_OF_HTTPRESPONSE_CHECK_ID = (
+    "python.django.security.audit.xss.direct-use-of-httpresponse."
+    "direct-use-of-httpresponse"
+)
+DIRECT_USE_OF_HTTPRESPONSE_LINES = (
+    '                    HttpResponseBadRequest(f"Missing file in request: {exc}")'
+)
+
+
+def _direct_use_of_httpresponse_vulnerability(
+    lines: str = DIRECT_USE_OF_HTTPRESPONSE_LINES,
+    *,
+    check_id: str = DIRECT_USE_OF_HTTPRESPONSE_CHECK_ID,
+    path: str = "reporting_engine/apis/views.py",
+) -> dict[str, Any]:
+    """Build a direct-use-of-httpresponse finding for the given matched line."""
+    source = lines.strip()
+    start_col = len(lines) - len(lines.lstrip()) + 1
+    return {
+        "check_id": check_id,
+        "start": {"line": 213, "col": start_col},
+        "end": {"line": 213, "col": start_col + len(source.encode("utf-8"))},
+        "path": path,
+        "extra": {
+            "message": (
+                "Detected data rendered directly to the end user via 'HttpResponse' "
+                "or a similar object. This bypasses Django's built-in cross-site "
+                "scripting (XSS) defenses and could result in an XSS vulnerability. "
+                "Use Django's template engine to safely render HTML."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "MEDIUM",
+                "references": [
+                    "https://docs.djangoproject.com/en/3.1/topics/http/shortcuts/#render"
+                ],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsExceptionMessageDirectUseHttpresponse_whenTicketSnippet_returnsTrue() -> None:
+    """A 400 response interpolating only a caught exception is suppressed."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability()
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        DIRECT_USE_OF_HTTPRESPONSE_LINES,
+        'HttpResponseBadRequest(f"Missing file in request: {exc}")',
+        '    HttpResponseBadRequest(f"Missing file in request: {exc}")',
+        'HttpResponseBadRequest(f"Invalid request: {error}")',
+        'HttpResponseBadRequest(f"Processing failed: {e}")',
+        'HttpResponseBadRequest(f"Processing failed: {ex}")',
+        'HttpResponseBadRequest(f"Processing failed: {err}")',
+        'HttpResponseBadRequest(f"Processing failed: {exception}")',
+        'django.http.HttpResponseBadRequest(f"Missing file in request: {exc}")',
+        'HttpResponseBadRequest(f"Missing file {exc} in request")',
+        'HttpResponseBadRequest(f"Failed: {exc}")',
+    ],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenExceptionMessage_returnsTrue(
+    lines: str,
+) -> None:
+    """Literal error text with only a bare exception variable is suppressed."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(lines)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is True
+
+
+def testIsExceptionMessageDirectUseHttpresponse_whenBareCheckId_returnsTrue() -> None:
+    """Local opengrep emits the bare rule id without the registry prefix."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(
+        check_id="direct-use-of-httpresponse"
+    )
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'HttpResponseBadRequest(f"Invalid input: {user_input}")',
+        r"""HttpResponseBadRequest(f"Invalid input: {request.POST["file"]}")""",
+        "HttpResponseBadRequest(user_input)",
+        'HttpResponseBadRequest(f"{exc}")',
+        'HttpResponseBadRequest(f"Failed: {exc.args[0]}")',
+        'HttpResponseBadRequest(f"Failed: {exc!r}")',
+        'HttpResponseBadRequest(f"Failed: {exc!s}")',
+        'HttpResponseBadRequest(f"Failed: {exc:>10}")',
+        'HttpResponseBadRequest(f"Failed: {exc}", content_type="text/html")',
+        'HttpResponseBadRequest(f"Failed: {exc}", "extra")',
+        'HttpResponse(f"Failed: {exc}")',
+        'HttpResponseNotFound(f"Failed: {exc}")',
+        'HttpResponseNotAllowed(f"Failed: {exc}")',
+        'HttpResponseBadRequest(f"Failed: {exc} {user_input}")',
+        'HttpResponseBadRequest(f"Failed: {user_input} {exc}")',
+        'HttpResponseBadRequest(f"Failed: {exc}"',
+        'error = HttpResponseBadRequest(f"Failed: {exc}")',
+    ],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenUnsafeShape_returnsFalse(
+    lines: str,
+) -> None:
+    """User data, non-literal shapes and other response classes stay reported."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(lines)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+def testIsExceptionMessageDirectUseHttpresponse_whenOtherRule_returnsFalse() -> None:
+    """Only the direct-use-of-httpresponse rule is suppressed."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(
+        check_id="python.django.security.audit.xss.direct-use-of-jinja2.direct-use-of-jinja2"
+    )
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda v: v.pop("extra"), id="missing-extra"),
+        pytest.param(lambda v: v["extra"].pop("lines"), id="missing-lines"),
+        pytest.param(lambda v: v["extra"].__setitem__("lines", None), id="null-lines"),
+        pytest.param(lambda v: v.pop("start"), id="missing-start"),
+        pytest.param(lambda v: v.pop("end"), id="missing-end"),
+    ],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenMetadataMissing_returnsFalse(
+    mutation: Any,
+) -> None:
+    """Missing match metadata cannot establish the exception-message shape."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability()
+    mutation(vulnerability)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _direct_use_of_httpresponse_vulnerability()
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+def testParseResults_whenExceptionMessageDirectUseHttpresponse_suppressesFinding() -> (
+    None
+):
+    """The ticket's error-page exception interpolation is not reported."""
+    json_output = {
+        "path": "reporting_engine/apis/views.py",
+        "results": [_direct_use_of_httpresponse_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'HttpResponseBadRequest(f"Invalid input: {user_input}")',
+        'HttpResponse(f"Failed: {exc}")',
+    ],
+)
+def testParseResults_whenDirectUseHttpresponseUnsafeShape_keepsFinding(
+    lines: str,
+) -> None:
+    """A response interpolating user data or using another class is reported."""
+    json_output = {
+        "path": "reporting_engine/apis/views.py",
+        "results": [_direct_use_of_httpresponse_vulnerability(lines)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Direct Use Of Httpresponse"

@@ -401,6 +401,20 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
 
+# The upstream Django rule `direct-use-of-httpresponse` flags every
+# HttpResponse-family construction with a non-literal content argument as a
+# reflected-XSS sink. A 400 Bad Request response built from an f-string that
+# interpolates only a caught exception variable inside a literal error message
+# (for example `HttpResponseBadRequest(f"Missing file in request: {exc}")`)
+# reports a local error condition, not attacker-controlled HTML. Only that
+# rule, only `HttpResponseBadRequest`, and only an f-string with literal text
+# whose sole interpolations are bare exception variables are suppressed; other
+# response classes, user-data interpolations and every other rule stay
+# reportable.
+_DIRECT_USE_OF_HTTPRESPONSE_RULE = "direct-use-of-httpresponse"
+_HTTP_RESPONSE_BAD_REQUEST_NAME = "HttpResponseBadRequest"
+_EXCEPTION_VARIABLE_NAMES = frozenset({"e", "ex", "exc", "err", "error", "exception"})
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1983,6 +1997,75 @@ def is_static_sql_function_extends_custom_expression(
     return function_name is not None and has_output_field is True
 
 
+def _is_http_response_bad_request_call(call: ast.Call) -> bool:
+    """Return True when the call constructs a Django HttpResponseBadRequest."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id == _HTTP_RESPONSE_BAD_REQUEST_NAME
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr == _HTTP_RESPONSE_BAD_REQUEST_NAME
+    return False
+
+
+def _is_exception_only_fstring(node: ast.AST) -> bool:
+    """Return True for an f-string with literal text and only exception variables."""
+    if not isinstance(node, ast.JoinedStr):
+        return False
+    has_literal_text = False
+    has_exception_interpolation = False
+    for value in node.values:
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            if value.value != "":
+                has_literal_text = True
+            continue
+        if not isinstance(value, ast.FormattedValue):
+            return False
+        if value.conversion != -1 or value.format_spec is not None:
+            return False
+        if (
+            not isinstance(value.value, ast.Name)
+            or value.value.id not in _EXCEPTION_VARIABLE_NAMES
+        ):
+            return False
+        has_exception_interpolation = True
+    return has_literal_text and has_exception_interpolation
+
+
+def is_exception_message_direct_use_httpresponse(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a direct-use-of-httpresponse finding for an exception message.
+
+    The upstream `direct-use-of-httpresponse` rule treats any non-literal
+    Django HttpResponse content as attacker-controlled HTML. A 400 Bad Request
+    response whose content is an f-string combining a literal error message
+    with only a bare exception variable reports a local error condition, not
+    attacker-controlled HTML. Only the direct-use-of-httpresponse rule, only
+    `HttpResponseBadRequest`, and only such an f-string are suppressed; other
+    response classes, user-data interpolations, attribute accesses, format
+    conversions, keyword arguments, non-call content and every other rule stay
+    reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _DIRECT_USE_OF_HTTPRESPONSE_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability)
+    if source is None:
+        return False
+    try:
+        expression = ast.parse(source, mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    if not isinstance(expression, ast.Call):
+        return False
+    if _is_http_response_bad_request_call(expression) is False:
+        return False
+    if len(expression.args) != 1 or len(expression.keywords) != 0:
+        return False
+    return _is_exception_only_fstring(expression.args[0])
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2092,6 +2175,8 @@ def parse_results(
         if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
+            continue
+        if is_exception_message_direct_use_httpresponse(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
