@@ -494,6 +494,13 @@ _GO_LEADING_STATEMENT_KEYWORDS_PATTERN = re.compile(
 _DIRECT_USE_OF_HTTPRESPONSE_RULE = "direct-use-of-httpresponse"
 _HTTP_RESPONSE_BAD_REQUEST_NAME = "HttpResponseBadRequest"
 
+# The upstream SQLAlchemy performance rule `len-all-count` matches
+# `len($X.all())` and only advises using `QUERY.count()` to send fewer rows to
+# the client. Its own message and metadata describe a performance improvement;
+# there is no attacker-controlled input or security consequence. Only the
+# len-all-count rule is suppressed; every other rule stays reportable.
+_LEN_ALL_COUNT_RULE = "len-all-count"
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -2463,6 +2470,18 @@ def is_exception_message_direct_use_httpresponse(
     return _is_exception_only_fstring(expression.args[0])
 
 
+def is_len_all_count_performance_lint(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a len-all-count finding, which is a query-efficiency lint.
+
+    The upstream SQLAlchemy performance rule flags `len(QUERY.all())` as less
+    efficient than `QUERY.count()` because it transfers rows to the client. The
+    rule has no attacker-controlled input or security consequence, so it is a
+    false positive as a security finding. Only the len-all-count rule is
+    suppressed; every other rule stays reportable.
+    """
+    return str(vulnerability.get("check_id", "")).split(".")[-1] == _LEN_ALL_COUNT_RULE
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2576,6 +2595,8 @@ def parse_results(
         if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
+            continue
+        if is_len_all_count_performance_lint(vulnerability):
             continue
         if is_exception_message_direct_use_httpresponse(vulnerability):
             continue

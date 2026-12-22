@@ -6651,3 +6651,113 @@ def testParseResults_whenDirectUseHttpresponseUnsafeShape_keepsFinding(
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Direct Use Of Httpresponse"
+
+
+LEN_ALL_COUNT_CHECK_ID = (
+    "python.sqlalchemy.performance.performance-improvements.len-all-count"
+)
+LEN_ALL_COUNT_LINES = "            len(ticket.checklists.all())"
+
+
+def _len_all_count_vulnerability(
+    lines: str = LEN_ALL_COUNT_LINES,
+    *,
+    check_id: str | None = LEN_ALL_COUNT_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a len-all-count finding for the given source line."""
+    vulnerability: dict[str, Any] = {
+        "start": {"line": 721, "col": 13},
+        "end": {"line": 721, "col": len(lines.encode("utf-8")) + 1},
+        "path": "reporting_engine/remediation/mcp_toolset/serializers.py",
+        "extra": {
+            "message": (
+                "Using QUERY.count() instead of len(QUERY.all()) sends less data "
+                "to the client since the SQLAlchemy method is performed server-side."
+            ),
+            "lines": lines,
+            "metadata": {
+                "category": "performance",
+                "technology": ["sqlalchemy"],
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if check_id is not None:
+        vulnerability["check_id"] = check_id
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    ("lines", "check_id"),
+    [
+        (LEN_ALL_COUNT_LINES, LEN_ALL_COUNT_CHECK_ID),
+        ("        blocks_count = len(window.blocks.all())", "len-all-count"),
+        ("len(persons.all())", LEN_ALL_COUNT_CHECK_ID),
+    ],
+)
+def testIsLenAllCountPerformanceLint_whenLenAllCount_returnsTrue(
+    lines: str, check_id: str
+) -> None:
+    """The upstream rule is a query-efficiency lint with no security impact."""
+    vulnerability = _len_all_count_vulnerability(lines, check_id=check_id)
+
+    assert utils.is_len_all_count_performance_lint(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "python.sqlalchemy.performance.performance-improvements.batch-import",
+        "python.sqlalchemy.performance.performance-improvements.len-all-count-extra",
+        "python.django.security.audit.custom-expression-as-sql.custom-expression-as-sql",
+    ],
+)
+def testIsLenAllCountPerformanceLint_whenOtherRule_returnsFalse(check_id: str) -> None:
+    """Other rules, including siblings in the same rule file, stay reported."""
+    vulnerability = _len_all_count_vulnerability(check_id=check_id)
+
+    assert utils.is_len_all_count_performance_lint(vulnerability) is False
+
+
+@pytest.mark.parametrize("check_id", [None, ""])
+def testIsLenAllCountPerformanceLint_whenCheckIdMissing_returnsFalse(
+    check_id: str | None,
+) -> None:
+    """A finding without a check id is never suppressed."""
+    vulnerability = _len_all_count_vulnerability(check_id=check_id)
+
+    assert utils.is_len_all_count_performance_lint(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        LEN_ALL_COUNT_LINES,
+        "        blocks_count = len(window.blocks.all())",
+    ],
+)
+def testParseResults_whenLenAllCount_suppressesFinding(lines: str) -> None:
+    """Neither ticket finding shape is emitted as a security vulnerability."""
+    json_output = {"results": [_len_all_count_vulnerability(lines)]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenSiblingPerformanceRule_keepsFinding() -> None:
+    """The unrelated batch-import rule in the same YAML file stays reported."""
+    json_output = {
+        "results": [
+            _len_all_count_vulnerability(
+                "for song in songs:\n    db.session.add(song)",
+                check_id=(
+                    "python.sqlalchemy.performance.performance-improvements.batch-import"
+                ),
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Batch Import"
