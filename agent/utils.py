@@ -202,7 +202,7 @@ _JAVASCRIPT_TEST_FILE_PATH_PATTERN = re.compile(
 _UNVERIFIED_SSL_CONTEXT_RULE = "unverified-ssl-context"
 _PYTHON_TEST_OR_EXAMPLE_PATH_PATTERN = re.compile(
     r"(?:^|/)(?:examples?|tests?)/"
-    r"|(?:^|/)(?:(?:test|example)(?:_[^/]*)?|[^/]*_(?:test|example))\.py$"
+    r"|(?:^|/)(?:(?:tests?|examples?)(?:_[^/]*)?|[^/]*_(?:test|example))\.py$"
 )
 
 # The upstream insecure-file-permissions rule flags any group/other execute

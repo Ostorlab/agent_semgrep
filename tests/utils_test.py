@@ -5538,6 +5538,8 @@ def testIsExampleOrTestScriptUnverifiedSslContext_whenExamplesTestScript_returns
         "infra/bus/ssl_test.py",
         "infra/bus/test.py",
         "infra/bus/example.py",
+        "infra/bus/tests.py",
+        "infra/bus/examples.py",
         "infra/bus/example_ssl.py",
         "infra/bus/ssl_example.py",
     ],
