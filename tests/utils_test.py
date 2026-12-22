@@ -638,6 +638,10 @@ ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING = '"Access token refused: %s"'
         (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
         (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
         (
+            'logger.warning("Access token refused: %s", Exc)',
+            '"Access token refused: %s"',
+        ),
+        (
             (
                 'logger.exception("delete_test_credential failed for test_credential_id=%s", '
                 "credential.test_credential_id)"
@@ -5467,6 +5471,1296 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFal
     assert (
         utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
     )
+
+
+AVOID_QUERY_SET_EXTRA_CHECK_ID = (
+    "python.django.security.audit.query-set-extra.avoid-query-set-extra"
+)
+AVOID_QUERY_SET_EXTRA_SOURCE = (
+    "scans.extra(\n"
+    '        select={"risk_rating_index": CASE_SQL}, order_by=["risk_rating_index"]\n'
+    "    )"
+)
+
+
+def _avoid_query_set_extra_vulnerability(
+    source: str = AVOID_QUERY_SET_EXTRA_SOURCE,
+    *,
+    check_id: str | None = AVOID_QUERY_SET_EXTRA_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an avoid-query-set-extra finding for the given call source."""
+    source_lines = source.splitlines() or [""]
+    vulnerability: dict[str, Any] = {
+        "start": {"line": 204, "col": 1},
+        "end": {
+            "line": 203 + len(source_lines),
+            "col": len(source_lines[-1].encode("utf-8")) + 1,
+        },
+        "path": "reporting_engine/alerts/org_summary_alert/org_summary.py",
+        "extra": {
+            "message": (
+                "QuerySet.extra' does not provide safeguards against SQL injection "
+                "and requires very careful use. SQL injection can lead to critical "
+                "data being stolen by attackers. Instead of using '.extra', use the "
+                "Django ORM and parameterized queries such as "
+                "`People.objects.get(name='Bob')`."
+            ),
+            "lines": source,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if check_id is not None:
+        vulnerability["check_id"] = check_id
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        AVOID_QUERY_SET_EXTRA_SOURCE,
+        'scans.extra(select={"risk_rating_index": RISK_ORDER_SQL})',
+        (
+            'scans.extra(select={"risk_rating_index": "static sql"}, '
+            'order_by=("risk_rating_index",))'
+        ),
+        (
+            "scans.extra(\n"
+            '    order_by=["risk_rating_index"],\n'
+            '    select={"risk_rating_index": CASE_SQL},\n'
+            ")"
+        ),
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenStaticSelect_returnsTrue(
+    source: str,
+) -> None:
+    """Static select mappings with fixed ordering are not SQL injection sinks."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is True
+
+
+def testIsStaticSelectAvoidQuerySetExtra_whenTicketFullLines_returnsTrue() -> None:
+    """The ticket's exact opengrep span, including the assignment prefix, works."""
+    lines = (
+        "    scans = scans.extra(\n"
+        '        select={"risk_rating_index": CASE_SQL}, order_by=["risk_rating_index"]\n'
+        "    )"
+    )
+    vulnerability = _avoid_query_set_extra_vulnerability(lines)
+    vulnerability["start"] = {"line": 204, "col": 13}
+    vulnerability["end"] = {"line": 206, "col": 6}
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            'scans.extra(select={"risk_rating_index": risk_order_sql}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL + user_input}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": f"{CASE_SQL}{user_order}"}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL, '
+            '"other": dynamic_column}, order_by=["risk_rating_index"])'
+        ),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, order_by=[user_order])'),
+        'scans.extra(select={"risk_rating_index": CASE_SQL}, order_by=order_by)',
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL}, '
+            'order_by="risk_rating_index")'
+        ),
+        ('scans.extra(select={column_name: CASE_SQL}, order_by=["risk_rating_index"])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, where=[user_filter])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, params=[user_input])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, tables=[user_table])'),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL}, '
+            "select_params=[user_input])"
+        ),
+        'scans.extra({"risk_rating_index": CASE_SQL})',
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, **extra_kwargs)'),
+        'scans.extra(select=select_mapping, order_by=["risk_rating_index"])',
+        'scans.extra(order_by=["risk_rating_index"])',
+        "scans.extra(select={})",
+        'extra(select={"risk_rating_index": CASE_SQL})',
+        (
+            'scans.extra(select={**other_select, "risk_rating_index": CASE_SQL}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        "this is not python code",
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenDynamicOrUnsafe_returnsFalse(
+    source: str,
+) -> None:
+    """Dynamic values, ordering and other extra arguments stay reportable."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda v: v.pop("extra"), id="missing-extra"),
+        pytest.param(lambda v: v["extra"].pop("lines"), id="missing-lines"),
+        pytest.param(lambda v: v["extra"].__setitem__("lines", None), id="null-lines"),
+        pytest.param(lambda v: v.pop("start"), id="missing-start"),
+        pytest.param(lambda v: v.pop("end"), id="missing-end"),
+        pytest.param(lambda v: v.pop("check_id"), id="missing-check-id"),
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenMetadataMissing_returnsFalse(
+    mutation: Any,
+) -> None:
+    """Missing match metadata cannot establish the static select shape."""
+    vulnerability = _avoid_query_set_extra_vulnerability()
+    mutation(vulnerability)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+def testIsStaticSelectAvoidQuerySetExtra_whenOtherRule_returnsFalse() -> None:
+    """Only avoid-query-set-extra findings are suppressed."""
+    vulnerability = _avoid_query_set_extra_vulnerability(
+        check_id="python.django.security.audit.custom-expression-as-sql.custom-expression-as-sql",
+    )
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'scans.extra(select={"risk_rating_index": CASE_SQL\x00})',
+        "scans.extra(select={" + "(" * 2000 + "CASE_SQL" + ")" * 2000 + "})",
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenUnparseableSource_returnsFalse(
+    source: str,
+) -> None:
+    """Null bytes or deeply nested source decline suppression."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _avoid_query_set_extra_vulnerability()
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+def testParseResults_whenStaticSelectAvoidQuerySetExtra_suppressesFinding() -> None:
+    """The ticket's static select mapping finding is not reported."""
+    json_output = {
+        "results": [_avoid_query_set_extra_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            'scans.extra(select={"risk_rating_index": risk_order_sql}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, where=[user_filter])'),
+    ],
+)
+def testParseResults_whenDynamicQuerySetExtra_keepsFinding(source: str) -> None:
+    """Dynamic select values or unsafe extra keywords remain reported."""
+    json_output = {
+        "results": [_avoid_query_set_extra_vulnerability(source)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Avoid Query Set Extra"
+
+
+DETECT_CHILD_PROCESS_CHECK_ID = (
+    "javascript.lang.security.detect-child-process.detect-child-process"
+)
+GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH = (
+    "grafana/packages/grafana-api-clients/src/generator/commands.ts"
+)
+DETECT_CHILD_PROCESS_LINES = (
+    "    execSync(variant.generateCommand, { stdio: 'inherit', cwd: basePath });"
+)
+DETECT_CHILD_PROCESS_RUN_OR_WARN_LINES = "    execSync(command, { cwd });"
+
+
+def _detect_child_process_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = DETECT_CHILD_PROCESS_CHECK_ID,
+    lines: str = DETECT_CHILD_PROCESS_LINES,
+    function_argument: str = "variant",
+    command: str = "variant.generateCommand",
+) -> dict[str, Any]:
+    """Build a semgrep detect-child-process taint finding."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 40, "col": 14},
+        "end": {"line": 40, "col": 14 + len(command)},
+        "extra": {
+            "message": (
+                "Detected calls to child_process from a function argument "
+                f"`{function_argument}`. This could lead to a command injection "
+                "if the input is user controllable. Try to avoid calls to "
+                "child_process, and if it is needed ensure user input is "
+                "correctly sanitized or sandboxed. "
+            ),
+            "lines": lines,
+            "metavars": {
+                "$FUNC": {
+                    "start": {"line": 37, "col": 51},
+                    "end": {"line": 37, "col": 51 + len(function_argument)},
+                    "abstract_content": function_argument,
+                },
+                "$CMD": {
+                    "start": {"line": 40, "col": 14},
+                    "end": {"line": 40, "col": 14 + len(command)},
+                    "abstract_content": command,
+                },
+            },
+            "metadata": {
+                "technology": ["javascript", "typescript"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "ERROR",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenGeneratorCommandsPath_returnsTrue() -> (
+    None
+):
+    """The Grafana API client generator commands file is build-time tooling."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "packages/grafana-api-clients/src/generator/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/commands.ts",
+        "/code/grafana-main-4f26a4c6e42b-clean/packages/grafana-api-clients/src/generator/commands.ts",
+        "grafana-main-4f26a4c6e42b-clean/packages/grafana-api-clients/src/generator/commands.ts",
+    ],
+)
+def testIsBuildTimeCodegenDetectChildProcess_whenGeneratorPathVariant_returnsTrue(
+    path: str,
+) -> None:
+    """Archive and checkout prefixes keep the generator commands path."""
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/packages/grafana-api-clients/src/generator/commands.ts.bak",
+        "grafana/packages/grafana-api-clients/src/generator/commands.js",
+        "grafana/packages/grafana-api-clients/src/generator/commands.test.ts",
+        "grafana/packages/grafana-api-clients/src/generator/generate.ts",
+        "grafana/packages/grafana-api-clients/src/generator/other/commands.ts",
+        "grafana/packages/grafana-api-clients/src/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/command.ts",
+        "grafana/packages/other-package/src/generator/commands.ts",
+        "grafana/public/app/features/commands.ts",
+        "grafana/pkg/services/commands.ts",
+    ],
+)
+def testIsBuildTimeCodegenDetectChildProcess_whenOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Other generator and runtime files remain reportable."""
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenOtherRule_returnsFalse() -> None:
+    """Only detect-child-process is suppressed inside the generator file."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(
+        path,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _detect_child_process_vulnerability(None)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, "") is False
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("lines", "function_argument", "command"),
+    [
+        (DETECT_CHILD_PROCESS_LINES, "variant", "variant.generateCommand"),
+        (DETECT_CHILD_PROCESS_RUN_OR_WARN_LINES, "command", "command"),
+    ],
+)
+def testParseResults_whenBuildTimeCodegenDetectChildProcess_suppressesFinding(
+    lines: str,
+    function_argument: str,
+    command: str,
+) -> None:
+    """The generator's child_process findings are suppressed end to end."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(
+                path,
+                lines=lines,
+                function_argument=function_argument,
+                command=command,
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenFileScanGeneratorCommands_suppressesFinding() -> None:
+    """A file scan carries the generator path on the top-level json output."""
+    json_output = {
+        "path": GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH,
+        "results": [_detect_child_process_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenBareCheckIdInGeneratorCommands_suppressesFinding() -> None:
+    """Local opengrep emits the bare detect-child-process rule id."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(path, check_id="detect-child-process")
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/pkg/services/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/generate.ts",
+    ],
+)
+def testParseResults_whenRuntimeDetectChildProcess_keepsFinding(path: str) -> None:
+    """The same rule in runtime or another generator file stays reported."""
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(
+                path,
+                lines="    execSync(userInput);",
+                function_argument="userInput",
+                command="userInput",
+            )
+        ],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Child Process"
+
+
+def testParseResults_whenOtherRuleInGeneratorCommands_keepsFinding() -> None:
+    """Another rule in the generator commands file stays reported."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(
+        path,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+
+
+# Django controls its CI/test/development environment through dedicated settings
+# modules (for example `settings_ci.py`). The upstream missing-throttle-config
+# rule flags any `REST_FRAMEWORK` assignment without default throttles, including
+# these non-production settings modules that are never served at runtime. Only
+# that rule inside a non-production settings module is suppressed; production
+# settings modules and every other rule stay reportable.
+MISSING_THROTTLE_CONFIG_CHECK_ID = (
+    "python.django.security.audit.django-rest-framework."
+    "missing-throttle-config.missing-throttle-config"
+)
+MISSING_THROTTLE_CONFIG_LINES = "REST_FRAMEWORK = {"
+
+
+def _missing_throttle_config_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = MISSING_THROTTLE_CONFIG_CHECK_ID,
+    lines: str = MISSING_THROTTLE_CONFIG_LINES,
+) -> dict[str, Any]:
+    """Build a semgrep missing-throttle-config finding at the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 232, "col": 1},
+        "end": {"line": 232, "col": 1 + len(lines.encode("utf-8"))},
+        "extra": {
+            "message": (
+                "Django REST framework configuration is missing default rate- "
+                "limiting options. This could inadvertently allow resource "
+                "starvation or Denial of Service (DoS) attacks. Add "
+                "'DEFAULT_THROTTLE_CLASSES' and 'DEFAULT_THROTTLE_RATES' "
+                "to add rate-limiting to your application."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ostorlab/settings_ci.py",
+        "reporting_engine/ostorlab/settings_dev.py",
+        "reporting_engine/ostorlab/settings_test.py",
+        "project/settings_testing.py",
+        "project/test_settings.py",
+        "project/settings/ci.py",
+        (
+            "/code/ogle_reporting_engine_7fa89157baf0e75ba9147baf7c467eb719fba13d/"
+            "reporting_engine/ostorlab/settings_ci.py"
+        ),
+    ],
+)
+def testIsNonProductionSettingsMissingThrottleConfig_whenCiTestSettings_returnsTrue(
+    path: str,
+) -> None:
+    """CI, test and development settings modules are not production runtime."""
+    vulnerability = _missing_throttle_config_vulnerability(path)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ostorlab/settings.py",
+        "reporting_engine/ostorlab/settings_production.py",
+        "reporting_engine/ostorlab/settings_prod.py",
+        "reporting_engine/ostorlab/settings_base.py",
+        "reporting_engine/ostorlab/settings_common.py",
+        "src/settings.py",
+        "src/configuration.py",
+        "src/settings_city.py",
+        "src/settings_ci.py.bak",
+        "src/settings_ci/__init__.py",
+        "tests/test_settings_ci.py",
+        "/code/ogle_reporting_engine_abc123/reporting_engine/ostorlab/settings.py",
+    ],
+)
+def testIsNonProductionSettingsMissingThrottleConfig_whenProductionOrOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Production settings modules and lookalike paths remain reportable."""
+    vulnerability = _missing_throttle_config_vulnerability(path)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the missing-throttle-config rule is suppressed."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(
+        path, check_id="python.django.security.audit.no-csrf-exempt.no-csrf-exempt"
+    )
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenPathMissing_returnsFalse() -> (
+    None
+):
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _missing_throttle_config_vulnerability(None)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, "")
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenCiSettingsMissingThrottleConfig_suppressesFinding() -> None:
+    """The ticket's CI settings finding is suppressed end to end."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    json_output = {
+        "results": [_missing_throttle_config_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenCiSettingsFileScan_suppressesFinding() -> None:
+    """A file scan carries the settings path on the top-level json output."""
+    json_output = {
+        "path": "reporting_engine/ostorlab/settings_ci.py",
+        "results": [_missing_throttle_config_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenProductionSettingsMissingThrottleConfig_keepsFinding() -> None:
+    """The same rule in production settings remains reported."""
+    path = "reporting_engine/ostorlab/settings_production.py"
+    json_output = {
+        "results": [_missing_throttle_config_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Missing Throttle Config"
+
+
+def testParseResults_whenOtherRuleInCiSettings_keepsFinding() -> None:
+    """Another rule in the CI settings module stays reported."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(
+        path, check_id="python.django.security.audit.no-csrf-exempt.no-csrf-exempt"
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+
+
+ITERATE_OVER_EMPTY_MAP_CHECK_ID = (
+    "trailofbits.go.iterate-over-empty-map.iterate-over-empty-map"
+)
+ITERATE_OVER_EMPTY_MAP_LINES = (
+    "settings := map[string]string{}\n"
+    '\tflattenSetting(settings, "", tree)\n'
+    "\tfor path := range settings {\n"
+    "\t\tif isNodeLocal(path) {\n"
+    "\t\t\tdelete(settings, path)\n"
+    "\t\t}\n"
+    "\t}"
+)
+
+
+def _iterate_over_empty_map_vulnerability(
+    lines: str = ITERATE_OVER_EMPTY_MAP_LINES,
+    *,
+    map_variable: str | None = "settings",
+    check_id: str = ITERATE_OVER_EMPTY_MAP_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an iterate-over-empty-map finding for the given matched lines."""
+    extra: dict[str, Any] = {
+        "message": (
+            "Iteration over a possibly empty map `settings`. This is likely a "
+            "bug or redundant code"
+        ),
+        "lines": lines,
+        "metadata": {
+            "technology": ["--no-technology--"],
+            "impact": "LOW",
+            "references": [
+                "https://blog.trailofbits.com/2019/11/07/attacking-go-vr-ttps/"
+            ],
+        },
+        "severity": "WARNING",
+    }
+    if map_variable is not None:
+        extra["metavars"] = {
+            "$C": {
+                "start": {"line": 47, "col": 2},
+                "end": {"line": 47, "col": 2 + len(map_variable)},
+                "abstract_content": map_variable,
+            }
+        }
+    return {
+        "check_id": check_id,
+        "path": "mattermost/server/platform/shared/healthcheck/config_settings.go",
+        "start": {"line": 47, "col": 2},
+        "end": {"line": 53, "col": 3},
+        "extra": extra,
+    }
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ITERATE_OVER_EMPTY_MAP_LINES,
+        (
+            "settings := make(map[string]string)\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\thelpers.Flatten(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(\n\t\tsettings,\n\t\t"",\n\t\ttree,\n\t)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tpopulate(&settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\twrap(flattenSetting(settings, "", tree))\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+    ],
+)
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenHelperPopulatesMap_returnsTrue(
+    lines: str,
+) -> None:
+    """A helper call receiving the map can populate it by reference."""
+    vulnerability = _iterate_over_empty_map_vulnerability(lines)
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is True
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapNameDiffers_returnsTrue() -> (
+    None
+):
+    """The captured map variable name drives the initialization and loop checks."""
+    lines = (
+        "values := map[string]string{}\n"
+        '\tflattenSetting(values, "", tree)\n'
+        "\tfor key := range values {\n"
+        "\t}"
+    )
+    vulnerability = _iterate_over_empty_map_vulnerability(lines, map_variable="values")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (
+            "settings := map[string]string{}\n"
+            "\tfor path := range settings {\n"
+            "\t\tif isNodeLocal(path) {\n"
+            "\t\t\tdelete(settings, path)\n"
+            "\t\t}\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "other := map[string]string{}\n"
+            '\tflattenSetting(other, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tfor path := range settings {\n"
+            '\t\tflattenSetting(settings, "", tree)\n'
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tdefer flattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tgo flattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tdelete(settings, "key")\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tcount := len(settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tclear(settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            "\tprint(settings)\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\t// flattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tmsg := "flattenSetting(settings, \\"\\", tree)"\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tsettings = map[string]string{}\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tsettings, err = loadSettings()\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            '\tsettings, ok := m["settings"]\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := map[string]string{}\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tother, settings := loadSettings()\n"
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            'settings := map[string]string{"key": "value"}\n'
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+        (
+            "settings := make(map[string]string, 10)\n"
+            '\tflattenSetting(settings, "", tree)\n'
+            "\tfor path := range settings {\n"
+            "\t}"
+        ),
+    ],
+)
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenNotHelperPopulated_returnsFalse(
+    lines: str,
+) -> None:
+    """Empty loops, unrelated calls, modifiers and builtins stay reportable."""
+    vulnerability = _iterate_over_empty_map_vulnerability(lines)
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenOtherRule_returnsFalse() -> None:
+    """Only the iterate-over-empty-map rule is suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability(
+        check_id="trailofbits.go.integer-overflow.integer-overflow"
+    )
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapMetavarMissing_returnsFalse() -> (
+    None
+):
+    """A finding without the captured map variable is never suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability(map_variable=None)
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenMapMetavarMismatch_returnsFalse() -> (
+    None
+):
+    """The captured map variable must match the initialized and iterated map."""
+    vulnerability = _iterate_over_empty_map_vulnerability(map_variable="other")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenExtraMissing_returnsFalse() -> (
+    None
+):
+    """A finding without extra metadata is never suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability()
+    vulnerability.pop("extra")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testIsHelperPopulatedGoMapIterateOverEmptyMap_whenLinesMissing_returnsFalse() -> (
+    None
+):
+    """A finding without matched lines is never suppressed."""
+    vulnerability = _iterate_over_empty_map_vulnerability()
+    vulnerability["extra"].pop("lines")
+
+    assert (
+        utils.is_helper_populated_go_map_iterate_over_empty_map(vulnerability) is False
+    )
+
+
+def testParseResults_whenHelperPopulatesGoMap_suppressesFinding() -> None:
+    """The ticket's helper-populated Go map finding is not reported."""
+    json_output = {
+        "path": "mattermost/server/platform/shared/healthcheck/config_settings.go",
+        "results": [_iterate_over_empty_map_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenGoMapStaysEmpty_keepsFinding() -> None:
+    """A genuinely unpopulated empty map iteration is still reported."""
+    lines = "settings := map[string]string{}\n\tfor path := range settings {\n\t}"
+    json_output = {
+        "path": "mattermost/server/platform/shared/healthcheck/config_settings.go",
+        "results": [_iterate_over_empty_map_vulnerability(lines)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Iterate Over Empty Map"
+
+
+DIRECT_USE_OF_HTTPRESPONSE_CHECK_ID = (
+    "python.django.security.audit.xss.direct-use-of-httpresponse."
+    "direct-use-of-httpresponse"
+)
+DIRECT_USE_OF_HTTPRESPONSE_LINES = (
+    '                    HttpResponseBadRequest(f"Missing file in request: {exc}")'
+)
+
+
+def _direct_use_of_httpresponse_vulnerability(
+    lines: str = DIRECT_USE_OF_HTTPRESPONSE_LINES,
+    *,
+    check_id: str = DIRECT_USE_OF_HTTPRESPONSE_CHECK_ID,
+    path: str = "reporting_engine/apis/views.py",
+) -> dict[str, Any]:
+    """Build a direct-use-of-httpresponse finding for the given matched line."""
+    source = lines.strip()
+    start_col = len(lines) - len(lines.lstrip()) + 1
+    return {
+        "check_id": check_id,
+        "start": {"line": 213, "col": start_col},
+        "end": {"line": 213, "col": start_col + len(source.encode("utf-8"))},
+        "path": path,
+        "extra": {
+            "message": (
+                "Detected data rendered directly to the end user via 'HttpResponse' "
+                "or a similar object. This bypasses Django's built-in cross-site "
+                "scripting (XSS) defenses and could result in an XSS vulnerability. "
+                "Use Django's template engine to safely render HTML."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "MEDIUM",
+                "references": [
+                    "https://docs.djangoproject.com/en/3.1/topics/http/shortcuts/#render"
+                ],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsExceptionMessageDirectUseHttpresponse_whenTicketSnippet_returnsTrue() -> None:
+    """A 400 response interpolating only a caught exception is suppressed."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability()
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        DIRECT_USE_OF_HTTPRESPONSE_LINES,
+        'HttpResponseBadRequest(f"Missing file in request: {exc}")',
+        '    HttpResponseBadRequest(f"Missing file in request: {exc}")',
+        'HttpResponseBadRequest(f"Invalid request: {error}")',
+        'HttpResponseBadRequest(f"Processing failed: {e}")',
+        'HttpResponseBadRequest(f"Processing failed: {ex}")',
+        'HttpResponseBadRequest(f"Processing failed: {err}")',
+        'HttpResponseBadRequest(f"Processing failed: {exception}")',
+        'HttpResponseBadRequest(f"Processing failed: {Exc}")',
+        'HttpResponseBadRequest(f"Processing failed: {ERROR}")',
+        'django.http.HttpResponseBadRequest(f"Missing file in request: {exc}")',
+        'HttpResponseBadRequest(f"Missing file {exc} in request")',
+        'HttpResponseBadRequest(f"Failed: {exc}")',
+    ],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenExceptionMessage_returnsTrue(
+    lines: str,
+) -> None:
+    """Literal error text with only a bare exception variable is suppressed."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(lines)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is True
+
+
+def testIsExceptionMessageDirectUseHttpresponse_whenBareCheckId_returnsTrue() -> None:
+    """Local opengrep emits the bare rule id without the registry prefix."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(
+        check_id="direct-use-of-httpresponse"
+    )
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'HttpResponseBadRequest(f"Invalid input: {user_input}")',
+        r"""HttpResponseBadRequest(f"Invalid input: {request.POST["file"]}")""",
+        "HttpResponseBadRequest(user_input)",
+        'HttpResponseBadRequest(f"{exc}")',
+        'HttpResponseBadRequest(f"Failed: {exc.args[0]}")',
+        'HttpResponseBadRequest(f"Failed: {exc!r}")',
+        'HttpResponseBadRequest(f"Failed: {exc!s}")',
+        'HttpResponseBadRequest(f"Failed: {exc:>10}")',
+        'HttpResponseBadRequest(f"Failed: {exc}", content_type="text/html")',
+        'HttpResponseBadRequest(f"Failed: {exc}", "extra")',
+        'HttpResponse(f"Failed: {exc}")',
+        'HttpResponseNotFound(f"Failed: {exc}")',
+        'HttpResponseNotAllowed(f"Failed: {exc}")',
+        'HttpResponseBadRequest(f"Failed: {exc} {user_input}")',
+        'HttpResponseBadRequest(f"Failed: {user_input} {exc}")',
+        'HttpResponseBadRequest(f"Failed: {exc}"',
+        'error = HttpResponseBadRequest(f"Failed: {exc}")',
+    ],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenUnsafeShape_returnsFalse(
+    lines: str,
+) -> None:
+    """User data, non-literal shapes and other response classes stay reported."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(lines)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+def testIsExceptionMessageDirectUseHttpresponse_whenOtherRule_returnsFalse() -> None:
+    """Only the direct-use-of-httpresponse rule is suppressed."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability(
+        check_id="python.django.security.audit.xss.direct-use-of-jinja2.direct-use-of-jinja2"
+    )
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda v: v.pop("extra"), id="missing-extra"),
+        pytest.param(lambda v: v["extra"].pop("lines"), id="missing-lines"),
+        pytest.param(lambda v: v["extra"].__setitem__("lines", None), id="null-lines"),
+        pytest.param(lambda v: v.pop("start"), id="missing-start"),
+        pytest.param(lambda v: v.pop("end"), id="missing-end"),
+    ],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenMetadataMissing_returnsFalse(
+    mutation: Any,
+) -> None:
+    """Missing match metadata cannot establish the exception-message shape."""
+    vulnerability = _direct_use_of_httpresponse_vulnerability()
+    mutation(vulnerability)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsExceptionMessageDirectUseHttpresponse_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _direct_use_of_httpresponse_vulnerability()
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert utils.is_exception_message_direct_use_httpresponse(vulnerability) is False
+
+
+def testParseResults_whenExceptionMessageDirectUseHttpresponse_suppressesFinding() -> (
+    None
+):
+    """The ticket's error-page exception interpolation is not reported."""
+    json_output = {
+        "path": "reporting_engine/apis/views.py",
+        "results": [_direct_use_of_httpresponse_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        'HttpResponseBadRequest(f"Invalid input: {user_input}")',
+        'HttpResponse(f"Failed: {exc}")',
+    ],
+)
+def testParseResults_whenDirectUseHttpresponseUnsafeShape_keepsFinding(
+    lines: str,
+) -> None:
+    """A response interpolating user data or using another class is reported."""
+    json_output = {
+        "path": "reporting_engine/apis/views.py",
+        "results": [_direct_use_of_httpresponse_vulnerability(lines)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Direct Use Of Httpresponse"
+
+
+LEN_ALL_COUNT_CHECK_ID = (
+    "python.sqlalchemy.performance.performance-improvements.len-all-count"
+)
+LEN_ALL_COUNT_LINES = "            len(ticket.checklists.all())"
+
+
+def _len_all_count_vulnerability(
+    lines: str = LEN_ALL_COUNT_LINES,
+    *,
+    check_id: str | None = LEN_ALL_COUNT_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a len-all-count finding for the given source line."""
+    vulnerability: dict[str, Any] = {
+        "start": {"line": 721, "col": 13},
+        "end": {"line": 721, "col": len(lines.encode("utf-8")) + 1},
+        "path": "reporting_engine/remediation/mcp_toolset/serializers.py",
+        "extra": {
+            "message": (
+                "Using QUERY.count() instead of len(QUERY.all()) sends less data "
+                "to the client since the SQLAlchemy method is performed server-side."
+            ),
+            "lines": lines,
+            "metadata": {
+                "category": "performance",
+                "technology": ["sqlalchemy"],
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if check_id is not None:
+        vulnerability["check_id"] = check_id
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    ("lines", "check_id"),
+    [
+        (LEN_ALL_COUNT_LINES, LEN_ALL_COUNT_CHECK_ID),
+        ("        blocks_count = len(window.blocks.all())", "len-all-count"),
+        ("len(persons.all())", LEN_ALL_COUNT_CHECK_ID),
+    ],
+)
+def testIsLenAllCountPerformanceLint_whenLenAllCount_returnsTrue(
+    lines: str, check_id: str
+) -> None:
+    """The upstream rule is a query-efficiency lint with no security impact."""
+    vulnerability = _len_all_count_vulnerability(lines, check_id=check_id)
+
+    assert utils.is_len_all_count_performance_lint(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "python.sqlalchemy.performance.performance-improvements.batch-import",
+        "python.sqlalchemy.performance.performance-improvements.len-all-count-extra",
+        "python.django.security.audit.custom-expression-as-sql.custom-expression-as-sql",
+    ],
+)
+def testIsLenAllCountPerformanceLint_whenOtherRule_returnsFalse(check_id: str) -> None:
+    """Other rules, including siblings in the same rule file, stay reported."""
+    vulnerability = _len_all_count_vulnerability(check_id=check_id)
+
+    assert utils.is_len_all_count_performance_lint(vulnerability) is False
+
+
+@pytest.mark.parametrize("check_id", [None, ""])
+def testIsLenAllCountPerformanceLint_whenCheckIdMissing_returnsFalse(
+    check_id: str | None,
+) -> None:
+    """A finding without a check id is never suppressed."""
+    vulnerability = _len_all_count_vulnerability(check_id=check_id)
+
+    assert utils.is_len_all_count_performance_lint(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        LEN_ALL_COUNT_LINES,
+        "        blocks_count = len(window.blocks.all())",
+    ],
+)
+def testParseResults_whenLenAllCount_suppressesFinding(lines: str) -> None:
+    """Neither ticket finding shape is emitted as a security vulnerability."""
+    json_output = {"results": [_len_all_count_vulnerability(lines)]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenSiblingPerformanceRule_keepsFinding() -> None:
+    """The unrelated batch-import rule in the same YAML file stays reported."""
+    json_output = {
+        "results": [
+            _len_all_count_vulnerability(
+                "for song in songs:\n    db.session.add(song)",
+                check_id=(
+                    "python.sqlalchemy.performance.performance-improvements.batch-import"
+                ),
+            )
+        ],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Batch Import"
 
 
 UNVERIFIED_SSL_CONTEXT_CHECK_ID = (
