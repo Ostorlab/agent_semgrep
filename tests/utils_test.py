@@ -5469,6 +5469,665 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFal
     )
 
 
+AVOID_QUERY_SET_EXTRA_CHECK_ID = (
+    "python.django.security.audit.query-set-extra.avoid-query-set-extra"
+)
+AVOID_QUERY_SET_EXTRA_SOURCE = (
+    "scans.extra(\n"
+    '        select={"risk_rating_index": CASE_SQL}, order_by=["risk_rating_index"]\n'
+    "    )"
+)
+
+
+def _avoid_query_set_extra_vulnerability(
+    source: str = AVOID_QUERY_SET_EXTRA_SOURCE,
+    *,
+    check_id: str | None = AVOID_QUERY_SET_EXTRA_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an avoid-query-set-extra finding for the given call source."""
+    source_lines = source.splitlines() or [""]
+    vulnerability: dict[str, Any] = {
+        "start": {"line": 204, "col": 1},
+        "end": {
+            "line": 203 + len(source_lines),
+            "col": len(source_lines[-1].encode("utf-8")) + 1,
+        },
+        "path": "reporting_engine/alerts/org_summary_alert/org_summary.py",
+        "extra": {
+            "message": (
+                "QuerySet.extra' does not provide safeguards against SQL injection "
+                "and requires very careful use. SQL injection can lead to critical "
+                "data being stolen by attackers. Instead of using '.extra', use the "
+                "Django ORM and parameterized queries such as "
+                "`People.objects.get(name='Bob')`."
+            ),
+            "lines": source,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if check_id is not None:
+        vulnerability["check_id"] = check_id
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        AVOID_QUERY_SET_EXTRA_SOURCE,
+        'scans.extra(select={"risk_rating_index": RISK_ORDER_SQL})',
+        (
+            'scans.extra(select={"risk_rating_index": "static sql"}, '
+            'order_by=("risk_rating_index",))'
+        ),
+        (
+            "scans.extra(\n"
+            '    order_by=["risk_rating_index"],\n'
+            '    select={"risk_rating_index": CASE_SQL},\n'
+            ")"
+        ),
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenStaticSelect_returnsTrue(
+    source: str,
+) -> None:
+    """Static select mappings with fixed ordering are not SQL injection sinks."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is True
+
+
+def testIsStaticSelectAvoidQuerySetExtra_whenTicketFullLines_returnsTrue() -> None:
+    """The ticket's exact opengrep span, including the assignment prefix, works."""
+    lines = (
+        "    scans = scans.extra(\n"
+        '        select={"risk_rating_index": CASE_SQL}, order_by=["risk_rating_index"]\n'
+        "    )"
+    )
+    vulnerability = _avoid_query_set_extra_vulnerability(lines)
+    vulnerability["start"] = {"line": 204, "col": 13}
+    vulnerability["end"] = {"line": 206, "col": 6}
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            'scans.extra(select={"risk_rating_index": risk_order_sql}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL + user_input}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": f"{CASE_SQL}{user_order}"}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL, '
+            '"other": dynamic_column}, order_by=["risk_rating_index"])'
+        ),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, order_by=[user_order])'),
+        'scans.extra(select={"risk_rating_index": CASE_SQL}, order_by=order_by)',
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL}, '
+            'order_by="risk_rating_index")'
+        ),
+        ('scans.extra(select={column_name: CASE_SQL}, order_by=["risk_rating_index"])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, where=[user_filter])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, params=[user_input])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, tables=[user_table])'),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL}, '
+            "select_params=[user_input])"
+        ),
+        'scans.extra({"risk_rating_index": CASE_SQL})',
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, **extra_kwargs)'),
+        'scans.extra(select=select_mapping, order_by=["risk_rating_index"])',
+        'scans.extra(order_by=["risk_rating_index"])',
+        "scans.extra(select={})",
+        'extra(select={"risk_rating_index": CASE_SQL})',
+        (
+            'scans.extra(select={**other_select, "risk_rating_index": CASE_SQL}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        "this is not python code",
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenDynamicOrUnsafe_returnsFalse(
+    source: str,
+) -> None:
+    """Dynamic values, ordering and other extra arguments stay reportable."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda v: v.pop("extra"), id="missing-extra"),
+        pytest.param(lambda v: v["extra"].pop("lines"), id="missing-lines"),
+        pytest.param(lambda v: v["extra"].__setitem__("lines", None), id="null-lines"),
+        pytest.param(lambda v: v.pop("start"), id="missing-start"),
+        pytest.param(lambda v: v.pop("end"), id="missing-end"),
+        pytest.param(lambda v: v.pop("check_id"), id="missing-check-id"),
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenMetadataMissing_returnsFalse(
+    mutation: Any,
+) -> None:
+    """Missing match metadata cannot establish the static select shape."""
+    vulnerability = _avoid_query_set_extra_vulnerability()
+    mutation(vulnerability)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+def testIsStaticSelectAvoidQuerySetExtra_whenOtherRule_returnsFalse() -> None:
+    """Only avoid-query-set-extra findings are suppressed."""
+    vulnerability = _avoid_query_set_extra_vulnerability(
+        check_id="python.django.security.audit.custom-expression-as-sql.custom-expression-as-sql",
+    )
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'scans.extra(select={"risk_rating_index": CASE_SQL\x00})',
+        "scans.extra(select={" + "(" * 2000 + "CASE_SQL" + ")" * 2000 + "})",
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenUnparseableSource_returnsFalse(
+    source: str,
+) -> None:
+    """Null bytes or deeply nested source decline suppression."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _avoid_query_set_extra_vulnerability()
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+def testParseResults_whenStaticSelectAvoidQuerySetExtra_suppressesFinding() -> None:
+    """The ticket's static select mapping finding is not reported."""
+    json_output = {
+        "results": [_avoid_query_set_extra_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            'scans.extra(select={"risk_rating_index": risk_order_sql}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, where=[user_filter])'),
+    ],
+)
+def testParseResults_whenDynamicQuerySetExtra_keepsFinding(source: str) -> None:
+    """Dynamic select values or unsafe extra keywords remain reported."""
+    json_output = {
+        "results": [_avoid_query_set_extra_vulnerability(source)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Avoid Query Set Extra"
+
+
+DETECT_CHILD_PROCESS_CHECK_ID = (
+    "javascript.lang.security.detect-child-process.detect-child-process"
+)
+GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH = (
+    "grafana/packages/grafana-api-clients/src/generator/commands.ts"
+)
+DETECT_CHILD_PROCESS_LINES = (
+    "    execSync(variant.generateCommand, { stdio: 'inherit', cwd: basePath });"
+)
+DETECT_CHILD_PROCESS_RUN_OR_WARN_LINES = "    execSync(command, { cwd });"
+
+
+def _detect_child_process_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = DETECT_CHILD_PROCESS_CHECK_ID,
+    lines: str = DETECT_CHILD_PROCESS_LINES,
+    function_argument: str = "variant",
+    command: str = "variant.generateCommand",
+) -> dict[str, Any]:
+    """Build a semgrep detect-child-process taint finding."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 40, "col": 14},
+        "end": {"line": 40, "col": 14 + len(command)},
+        "extra": {
+            "message": (
+                "Detected calls to child_process from a function argument "
+                f"`{function_argument}`. This could lead to a command injection "
+                "if the input is user controllable. Try to avoid calls to "
+                "child_process, and if it is needed ensure user input is "
+                "correctly sanitized or sandboxed. "
+            ),
+            "lines": lines,
+            "metavars": {
+                "$FUNC": {
+                    "start": {"line": 37, "col": 51},
+                    "end": {"line": 37, "col": 51 + len(function_argument)},
+                    "abstract_content": function_argument,
+                },
+                "$CMD": {
+                    "start": {"line": 40, "col": 14},
+                    "end": {"line": 40, "col": 14 + len(command)},
+                    "abstract_content": command,
+                },
+            },
+            "metadata": {
+                "technology": ["javascript", "typescript"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "ERROR",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenGeneratorCommandsPath_returnsTrue() -> (
+    None
+):
+    """The Grafana API client generator commands file is build-time tooling."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "packages/grafana-api-clients/src/generator/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/commands.ts",
+        "/code/grafana-main-4f26a4c6e42b-clean/packages/grafana-api-clients/src/generator/commands.ts",
+        "grafana-main-4f26a4c6e42b-clean/packages/grafana-api-clients/src/generator/commands.ts",
+    ],
+)
+def testIsBuildTimeCodegenDetectChildProcess_whenGeneratorPathVariant_returnsTrue(
+    path: str,
+) -> None:
+    """Archive and checkout prefixes keep the generator commands path."""
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/packages/grafana-api-clients/src/generator/commands.ts.bak",
+        "grafana/packages/grafana-api-clients/src/generator/commands.js",
+        "grafana/packages/grafana-api-clients/src/generator/commands.test.ts",
+        "grafana/packages/grafana-api-clients/src/generator/generate.ts",
+        "grafana/packages/grafana-api-clients/src/generator/other/commands.ts",
+        "grafana/packages/grafana-api-clients/src/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/command.ts",
+        "grafana/packages/other-package/src/generator/commands.ts",
+        "grafana/public/app/features/commands.ts",
+        "grafana/pkg/services/commands.ts",
+    ],
+)
+def testIsBuildTimeCodegenDetectChildProcess_whenOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Other generator and runtime files remain reportable."""
+    vulnerability = _detect_child_process_vulnerability(path)
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenOtherRule_returnsFalse() -> None:
+    """Only detect-child-process is suppressed inside the generator file."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(
+        path,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _detect_child_process_vulnerability(None)
+
+    assert utils.is_build_time_codegen_detect_child_process(vulnerability, "") is False
+
+
+def testIsBuildTimeCodegenDetectChildProcess_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_build_time_codegen_detect_child_process(vulnerability, path) is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("lines", "function_argument", "command"),
+    [
+        (DETECT_CHILD_PROCESS_LINES, "variant", "variant.generateCommand"),
+        (DETECT_CHILD_PROCESS_RUN_OR_WARN_LINES, "command", "command"),
+    ],
+)
+def testParseResults_whenBuildTimeCodegenDetectChildProcess_suppressesFinding(
+    lines: str,
+    function_argument: str,
+    command: str,
+) -> None:
+    """The generator's child_process findings are suppressed end to end."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(
+                path,
+                lines=lines,
+                function_argument=function_argument,
+                command=command,
+            )
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenFileScanGeneratorCommands_suppressesFinding() -> None:
+    """A file scan carries the generator path on the top-level json output."""
+    json_output = {
+        "path": GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH,
+        "results": [_detect_child_process_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenBareCheckIdInGeneratorCommands_suppressesFinding() -> None:
+    """Local opengrep emits the bare detect-child-process rule id."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(path, check_id="detect-child-process")
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "grafana/pkg/services/commands.ts",
+        "grafana/packages/grafana-api-clients/src/generator/generate.ts",
+    ],
+)
+def testParseResults_whenRuntimeDetectChildProcess_keepsFinding(path: str) -> None:
+    """The same rule in runtime or another generator file stays reported."""
+    json_output = {
+        "results": [
+            _detect_child_process_vulnerability(
+                path,
+                lines="    execSync(userInput);",
+                function_argument="userInput",
+                command="userInput",
+            )
+        ],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Detect Child Process"
+
+
+def testParseResults_whenOtherRuleInGeneratorCommands_keepsFinding() -> None:
+    """Another rule in the generator commands file stays reported."""
+    path = GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH
+    vulnerability = _detect_child_process_vulnerability(
+        path,
+        check_id="javascript.browser.security.eval-detected.eval-detected",
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+
+
+# Django controls its CI/test/development environment through dedicated settings
+# modules (for example `settings_ci.py`). The upstream missing-throttle-config
+# rule flags any `REST_FRAMEWORK` assignment without default throttles, including
+# these non-production settings modules that are never served at runtime. Only
+# that rule inside a non-production settings module is suppressed; production
+# settings modules and every other rule stay reportable.
+MISSING_THROTTLE_CONFIG_CHECK_ID = (
+    "python.django.security.audit.django-rest-framework."
+    "missing-throttle-config.missing-throttle-config"
+)
+MISSING_THROTTLE_CONFIG_LINES = "REST_FRAMEWORK = {"
+
+
+def _missing_throttle_config_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = MISSING_THROTTLE_CONFIG_CHECK_ID,
+    lines: str = MISSING_THROTTLE_CONFIG_LINES,
+) -> dict[str, Any]:
+    """Build a semgrep missing-throttle-config finding at the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 232, "col": 1},
+        "end": {"line": 232, "col": 1 + len(lines.encode("utf-8"))},
+        "extra": {
+            "message": (
+                "Django REST framework configuration is missing default rate- "
+                "limiting options. This could inadvertently allow resource "
+                "starvation or Denial of Service (DoS) attacks. Add "
+                "'DEFAULT_THROTTLE_CLASSES' and 'DEFAULT_THROTTLE_RATES' "
+                "to add rate-limiting to your application."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ostorlab/settings_ci.py",
+        "reporting_engine/ostorlab/settings_dev.py",
+        "reporting_engine/ostorlab/settings_test.py",
+        "project/settings_testing.py",
+        "project/test_settings.py",
+        "project/settings/ci.py",
+        (
+            "/code/ogle_reporting_engine_7fa89157baf0e75ba9147baf7c467eb719fba13d/"
+            "reporting_engine/ostorlab/settings_ci.py"
+        ),
+    ],
+)
+def testIsNonProductionSettingsMissingThrottleConfig_whenCiTestSettings_returnsTrue(
+    path: str,
+) -> None:
+    """CI, test and development settings modules are not production runtime."""
+    vulnerability = _missing_throttle_config_vulnerability(path)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ostorlab/settings.py",
+        "reporting_engine/ostorlab/settings_production.py",
+        "reporting_engine/ostorlab/settings_prod.py",
+        "reporting_engine/ostorlab/settings_base.py",
+        "reporting_engine/ostorlab/settings_common.py",
+        "src/settings.py",
+        "src/configuration.py",
+        "src/settings_city.py",
+        "src/settings_ci.py.bak",
+        "src/settings_ci/__init__.py",
+        "tests/test_settings_ci.py",
+        "/code/ogle_reporting_engine_abc123/reporting_engine/ostorlab/settings.py",
+    ],
+)
+def testIsNonProductionSettingsMissingThrottleConfig_whenProductionOrOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Production settings modules and lookalike paths remain reportable."""
+    vulnerability = _missing_throttle_config_vulnerability(path)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the missing-throttle-config rule is suppressed."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(
+        path, check_id="python.django.security.audit.no-csrf-exempt.no-csrf-exempt"
+    )
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenPathMissing_returnsFalse() -> (
+    None
+):
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _missing_throttle_config_vulnerability(None)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, "")
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenCiSettingsMissingThrottleConfig_suppressesFinding() -> None:
+    """The ticket's CI settings finding is suppressed end to end."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    json_output = {
+        "results": [_missing_throttle_config_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenCiSettingsFileScan_suppressesFinding() -> None:
+    """A file scan carries the settings path on the top-level json output."""
+    json_output = {
+        "path": "reporting_engine/ostorlab/settings_ci.py",
+        "results": [_missing_throttle_config_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenProductionSettingsMissingThrottleConfig_keepsFinding() -> None:
+    """The same rule in production settings remains reported."""
+    path = "reporting_engine/ostorlab/settings_production.py"
+    json_output = {
+        "results": [_missing_throttle_config_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Missing Throttle Config"
+
+
+def testParseResults_whenOtherRuleInCiSettings_keepsFinding() -> None:
+    """Another rule in the CI settings module stays reported."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(
+        path, check_id="python.django.security.audit.no-csrf-exempt.no-csrf-exempt"
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+
+
 ITERATE_OVER_EMPTY_MAP_CHECK_ID = (
     "trailofbits.go.iterate-over-empty-map.iterate-over-empty-map"
 )
