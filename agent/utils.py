@@ -401,6 +401,13 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
 
+# The upstream SQLAlchemy performance rule `len-all-count` matches
+# `len($X.all())` and only advises using `QUERY.count()` to send fewer rows to
+# the client. Its own message and metadata describe a performance improvement;
+# there is no attacker-controlled input or security consequence. Only the
+# len-all-count rule is suppressed; every other rule stays reportable.
+_LEN_ALL_COUNT_RULE = "len-all-count"
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1983,6 +1990,18 @@ def is_static_sql_function_extends_custom_expression(
     return function_name is not None and has_output_field is True
 
 
+def is_len_all_count_performance_lint(vulnerability: dict[str, Any]) -> bool:
+    """Suppress a len-all-count finding, which is a query-efficiency lint.
+
+    The upstream SQLAlchemy performance rule flags `len(QUERY.all())` as less
+    efficient than `QUERY.count()` because it transfers rows to the client. The
+    rule has no attacker-controlled input or security consequence, so it is a
+    false positive as a security finding. Only the len-all-count rule is
+    suppressed; every other rule stays reportable.
+    """
+    return str(vulnerability.get("check_id", "")).split(".")[-1] == _LEN_ALL_COUNT_RULE
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2092,6 +2111,8 @@ def parse_results(
         if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
+            continue
+        if is_len_all_count_performance_lint(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
