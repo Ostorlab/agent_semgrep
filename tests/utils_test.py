@@ -5467,3 +5467,239 @@ def testIsStaticSqlFunctionExtendsCustomExpression_whenAstParseRaises_returnsFal
     assert (
         utils.is_static_sql_function_extends_custom_expression(vulnerability) is False
     )
+
+
+AVOID_QUERY_SET_EXTRA_CHECK_ID = (
+    "python.django.security.audit.query-set-extra.avoid-query-set-extra"
+)
+AVOID_QUERY_SET_EXTRA_SOURCE = (
+    "scans.extra(\n"
+    '        select={"risk_rating_index": CASE_SQL}, order_by=["risk_rating_index"]\n'
+    "    )"
+)
+
+
+def _avoid_query_set_extra_vulnerability(
+    source: str = AVOID_QUERY_SET_EXTRA_SOURCE,
+    *,
+    check_id: str | None = AVOID_QUERY_SET_EXTRA_CHECK_ID,
+) -> dict[str, Any]:
+    """Build an avoid-query-set-extra finding for the given call source."""
+    source_lines = source.splitlines() or [""]
+    vulnerability: dict[str, Any] = {
+        "start": {"line": 204, "col": 1},
+        "end": {
+            "line": 203 + len(source_lines),
+            "col": len(source_lines[-1].encode("utf-8")) + 1,
+        },
+        "path": "reporting_engine/alerts/org_summary_alert/org_summary.py",
+        "extra": {
+            "message": (
+                "QuerySet.extra' does not provide safeguards against SQL injection "
+                "and requires very careful use. SQL injection can lead to critical "
+                "data being stolen by attackers. Instead of using '.extra', use the "
+                "Django ORM and parameterized queries such as "
+                "`People.objects.get(name='Bob')`."
+            ),
+            "lines": source,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+    if check_id is not None:
+        vulnerability["check_id"] = check_id
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        AVOID_QUERY_SET_EXTRA_SOURCE,
+        'scans.extra(select={"risk_rating_index": RISK_ORDER_SQL})',
+        (
+            'scans.extra(select={"risk_rating_index": "static sql"}, '
+            'order_by=("risk_rating_index",))'
+        ),
+        (
+            "scans.extra(\n"
+            '    order_by=["risk_rating_index"],\n'
+            '    select={"risk_rating_index": CASE_SQL},\n'
+            ")"
+        ),
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenStaticSelect_returnsTrue(
+    source: str,
+) -> None:
+    """Static select mappings with fixed ordering are not SQL injection sinks."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is True
+
+
+def testIsStaticSelectAvoidQuerySetExtra_whenTicketFullLines_returnsTrue() -> None:
+    """The ticket's exact opengrep span, including the assignment prefix, works."""
+    lines = (
+        "    scans = scans.extra(\n"
+        '        select={"risk_rating_index": CASE_SQL}, order_by=["risk_rating_index"]\n'
+        "    )"
+    )
+    vulnerability = _avoid_query_set_extra_vulnerability(lines)
+    vulnerability["start"] = {"line": 204, "col": 13}
+    vulnerability["end"] = {"line": 206, "col": 6}
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            'scans.extra(select={"risk_rating_index": risk_order_sql}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL + user_input}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": f"{CASE_SQL}{user_order}"}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL, '
+            '"other": dynamic_column}, order_by=["risk_rating_index"])'
+        ),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, order_by=[user_order])'),
+        'scans.extra(select={"risk_rating_index": CASE_SQL}, order_by=order_by)',
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL}, '
+            'order_by="risk_rating_index")'
+        ),
+        ('scans.extra(select={column_name: CASE_SQL}, order_by=["risk_rating_index"])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, where=[user_filter])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, params=[user_input])'),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, tables=[user_table])'),
+        (
+            'scans.extra(select={"risk_rating_index": CASE_SQL}, '
+            "select_params=[user_input])"
+        ),
+        'scans.extra({"risk_rating_index": CASE_SQL})',
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, **extra_kwargs)'),
+        'scans.extra(select=select_mapping, order_by=["risk_rating_index"])',
+        'scans.extra(order_by=["risk_rating_index"])',
+        "scans.extra(select={})",
+        'extra(select={"risk_rating_index": CASE_SQL})',
+        (
+            'scans.extra(select={**other_select, "risk_rating_index": CASE_SQL}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        "this is not python code",
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenDynamicOrUnsafe_returnsFalse(
+    source: str,
+) -> None:
+    """Dynamic values, ordering and other extra arguments stay reportable."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(lambda v: v.pop("extra"), id="missing-extra"),
+        pytest.param(lambda v: v["extra"].pop("lines"), id="missing-lines"),
+        pytest.param(lambda v: v["extra"].__setitem__("lines", None), id="null-lines"),
+        pytest.param(lambda v: v.pop("start"), id="missing-start"),
+        pytest.param(lambda v: v.pop("end"), id="missing-end"),
+        pytest.param(lambda v: v.pop("check_id"), id="missing-check-id"),
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenMetadataMissing_returnsFalse(
+    mutation: Any,
+) -> None:
+    """Missing match metadata cannot establish the static select shape."""
+    vulnerability = _avoid_query_set_extra_vulnerability()
+    mutation(vulnerability)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+def testIsStaticSelectAvoidQuerySetExtra_whenOtherRule_returnsFalse() -> None:
+    """Only avoid-query-set-extra findings are suppressed."""
+    vulnerability = _avoid_query_set_extra_vulnerability(
+        check_id="python.django.security.audit.custom-expression-as-sql.custom-expression-as-sql",
+    )
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'scans.extra(select={"risk_rating_index": CASE_SQL\x00})',
+        "scans.extra(select={" + "(" * 2000 + "CASE_SQL" + ")" * 2000 + "})",
+    ],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenUnparseableSource_returnsFalse(
+    source: str,
+) -> None:
+    """Null bytes or deeply nested source decline suppression."""
+    vulnerability = _avoid_query_set_extra_vulnerability(source)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [SyntaxError, ValueError, RecursionError, MemoryError],
+)
+def testIsStaticSelectAvoidQuerySetExtra_whenAstParseRaises_returnsFalse(
+    exception: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any source-parsing failure declines suppression instead of aborting."""
+
+    def raising_parse(*args: Any, **kwargs: Any) -> Any:
+        raise exception("unparseable source")
+
+    vulnerability = _avoid_query_set_extra_vulnerability()
+    monkeypatch.setattr(ast, "parse", raising_parse)
+
+    assert utils.is_static_select_avoid_query_set_extra(vulnerability) is False
+
+
+def testParseResults_whenStaticSelectAvoidQuerySetExtra_suppressesFinding() -> None:
+    """The ticket's static select mapping finding is not reported."""
+    json_output = {
+        "results": [_avoid_query_set_extra_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        (
+            'scans.extra(select={"risk_rating_index": risk_order_sql}, '
+            'order_by=["risk_rating_index"])'
+        ),
+        ('scans.extra(select={"risk_rating_index": CASE_SQL}, where=[user_filter])'),
+    ],
+)
+def testParseResults_whenDynamicQuerySetExtra_keepsFinding(source: str) -> None:
+    """Dynamic select values or unsafe extra keywords remain reported."""
+    json_output = {
+        "results": [_avoid_query_set_extra_vulnerability(source)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Avoid Query Set Extra"

@@ -401,6 +401,12 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
 
+# The upstream `avoid-query-set-extra` rule only exempts a select mapping whose
+# values are string literals. A select mapping built from named uppercase
+# constant fragments plus a fixed literal ordering carries no user input.
+_AVOID_QUERY_SET_EXTRA_RULE = "avoid-query-set-extra"
+_NAMED_SQL_CONSTANT_PATTERN = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1983,6 +1989,77 @@ def is_static_sql_function_extends_custom_expression(
     return function_name is not None and has_output_field is True
 
 
+def _is_static_extra_select_value(node: ast.expr) -> bool:
+    """Return whether a select mapping value is a literal or named constant."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    return (
+        isinstance(node, ast.Name)
+        and _NAMED_SQL_CONSTANT_PATTERN.fullmatch(node.id) is not None
+    )
+
+
+def _is_static_extra_order_by(node: ast.expr) -> bool:
+    """Return whether an order_by argument is a fixed literal sequence."""
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return False
+    return all(
+        isinstance(element, ast.Constant) and isinstance(element.value, str)
+        for element in node.elts
+    )
+
+
+def is_static_select_avoid_query_set_extra(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an avoid-query-set-extra finding for a static select mapping.
+
+    The upstream rule flags every `.extra()` call except a select mapping with
+    literal string values. This filter accepts a select mapping with literal
+    string keys and values that are either literal strings or uppercase named
+    constants (the Python constant convention), plus an optional order_by list
+    of literal strings. Positional arguments, `**kwargs`, dynamic values,
+    dynamic ordering and any other `.extra()` keyword (`where`, `params`,
+    `tables`, `select_params`) remain reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _AVOID_QUERY_SET_EXTRA_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    try:
+        expression = ast.parse(textwrap.dedent(source).strip(), mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    call = expression.body
+    if not isinstance(call, ast.Call) or call.args:
+        return False
+    function = call.func
+    if not isinstance(function, ast.Attribute) or function.attr != "extra":
+        return False
+    keywords: dict[str, ast.expr] = {}
+    for keyword in call.keywords:
+        if keyword.arg is None or keyword.arg in keywords:
+            return False
+        keywords[keyword.arg] = keyword.value
+    if not set(keywords).issubset({"select", "order_by"}) or "select" not in keywords:
+        return False
+    select = keywords["select"]
+    if not isinstance(select, ast.Dict) or len(select.keys) == 0:
+        return False
+    if len(select.keys) != len(select.values):
+        return False
+    for key, value in zip(select.keys, select.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            return False
+        if _is_static_extra_select_value(value) is False:
+            return False
+    return "order_by" not in keywords or _is_static_extra_order_by(keywords["order_by"])
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2092,6 +2169,8 @@ def parse_results(
         if is_saml_acs_no_csrf_exempt(vulnerability):
             continue
         if is_static_sql_function_extends_custom_expression(vulnerability):
+            continue
+        if is_static_select_avoid_query_set_extra(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
