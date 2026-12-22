@@ -399,6 +399,88 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
 
+# The upstream `avoid-query-set-extra` rule only exempts a select mapping whose
+# values are string literals. A select mapping built from named uppercase
+# constant fragments plus a fixed literal ordering carries no user input.
+_AVOID_QUERY_SET_EXTRA_RULE = "avoid-query-set-extra"
+_NAMED_SQL_CONSTANT_PATTERN = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
+
+
+# Grafana's API client generator is build-time tooling: its `commands.ts`
+# executes developer-configured codegen commands with `execSync`
+# (`variant.generateCommand`), where the variant comes from the hardcoded OSS /
+# ENTERPRISE constants in `variants.ts`, never runtime or user input. The
+# upstream detect-child-process taint rule treats every function parameter as
+# attacker-controlled and flags the generator's child_process calls. Only that
+# rule inside the generator's commands.ts file is suppressed; runtime
+# child_process calls and every other rule stay reportable.
+_DETECT_CHILD_PROCESS_RULE = "detect-child-process"
+_GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH_PATTERN = re.compile(
+    r"(?:^|/)packages/grafana-api-clients/src/generator/commands\.ts$"
+)
+
+# The upstream Django rule `missing-throttle-config` flags any REST_FRAMEWORK
+# assignment without DEFAULT_THROTTLE_CLASSES/DEFAULT_THROTTLE_RATES. Django
+# settings modules used only for CI, tests or development (`settings_ci.py`,
+# `settings_test.py`, `settings_dev.py` and the equivalent prefixed or split
+# layouts) are never served in production, so a missing default throttle there
+# has no runtime DoS exposure. Only that rule inside a non-production settings
+# module is suppressed; production settings modules and every other rule stay
+# reportable.
+_MISSING_THROTTLE_CONFIG_RULE = "missing-throttle-config"
+_NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN = re.compile(
+    r"(?:^|/)(?:"
+    r"settings_(?:ci|dev|test|testing)\.py"
+    r"|(?:ci|dev|test|testing)_settings\.py"
+    r"|settings/(?:ci|dev|test|testing)\.py"
+    r")$"
+)
+
+# The upstream Trail of Bits Go rule `iterate-over-empty-map` flags a map
+# initialized empty and then iterated with `range`, unless it sees a direct
+# index write, increment, decrement or Unmarshal into the map. Go maps are
+# reference values: passing the map to a helper function (for example
+# `flattenSetting(settings, "", tree)`) lets the callee populate it, so the
+# map is not statically empty at the range loop. Only this rule, and only when
+# the captured map variable is passed as an argument to a non-builtin function
+# call between its empty initialization and the range loop (and not through a
+# deferred or goroutine call), is suppressed.
+_ITERATE_OVER_EMPTY_MAP_RULE = "iterate-over-empty-map"
+_GO_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GO_NON_CALL_KEYWORDS = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "range",
+        "switch",
+        "select",
+        "return",
+        "func",
+        "defer",
+        "go",
+        "var",
+        "const",
+        "type",
+        "struct",
+        "interface",
+        "map",
+        "chan",
+    }
+)
+_GO_NON_MUTATING_MAP_CALLS = frozenset(
+    {"delete", "len", "cap", "clear", "print", "println"}
+)
+_GO_CALL_START_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_$])"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\("
+)
+_GO_DEFERRED_OR_CONCURRENT_CALL_PATTERN = re.compile(r"\b(?:defer|go)\s+$")
+_GO_ASSIGNMENT_OPERATOR_PATTERN = re.compile(r"(?<![:=!<>+\-*/%&|^])(?::=|=)(?!=)")
+_GO_LEADING_STATEMENT_KEYWORDS_PATTERN = re.compile(
+    r"^(?:(?:if|else|for|switch|case|select|default|go|defer|var|const)\b\s*)+"
+)
+
 # The upstream Django rule `direct-use-of-httpresponse` flags every
 # HttpResponse-family construction with a non-literal content argument as a
 # reflected-XSS sink. A 400 Bad Request response built from an f-string that
@@ -1994,6 +2076,324 @@ def is_static_sql_function_extends_custom_expression(
     return function_name is not None and has_output_field is True
 
 
+def _is_static_extra_select_value(node: ast.expr) -> bool:
+    """Return whether a select mapping value is a literal or named constant."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    return (
+        isinstance(node, ast.Name)
+        and _NAMED_SQL_CONSTANT_PATTERN.fullmatch(node.id) is not None
+    )
+
+
+def _is_static_extra_order_by(node: ast.expr) -> bool:
+    """Return whether an order_by argument is a fixed literal sequence."""
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return False
+    return all(
+        isinstance(element, ast.Constant) and isinstance(element.value, str)
+        for element in node.elts
+    )
+
+
+def is_static_select_avoid_query_set_extra(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an avoid-query-set-extra finding for a static select mapping.
+
+    The upstream rule flags every `.extra()` call except a select mapping with
+    literal string values. This filter accepts a select mapping with literal
+    string keys and values that are either literal strings or uppercase named
+    constants (the Python constant convention), plus an optional order_by list
+    of literal strings. Positional arguments, `**kwargs`, dynamic values,
+    dynamic ordering and any other `.extra()` keyword (`where`, `params`,
+    `tables`, `select_params`) remain reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _AVOID_QUERY_SET_EXTRA_RULE
+    ):
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    try:
+        expression = ast.parse(textwrap.dedent(source).strip(), mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    call = expression.body
+    if not isinstance(call, ast.Call) or call.args:
+        return False
+    function = call.func
+    if not isinstance(function, ast.Attribute) or function.attr != "extra":
+        return False
+    keywords: dict[str, ast.expr] = {}
+    for keyword in call.keywords:
+        if keyword.arg is None or keyword.arg in keywords:
+            return False
+        keywords[keyword.arg] = keyword.value
+    if not set(keywords).issubset({"select", "order_by"}) or "select" not in keywords:
+        return False
+    select = keywords["select"]
+    if not isinstance(select, ast.Dict) or len(select.keys) == 0:
+        return False
+    if len(select.keys) != len(select.values):
+        return False
+    for key, value in zip(select.keys, select.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            return False
+        if _is_static_extra_select_value(value) is False:
+            return False
+    return "order_by" not in keywords or _is_static_extra_order_by(keywords["order_by"])
+
+
+def is_build_time_codegen_detect_child_process(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress detect-child-process findings in the build-time API client generator.
+
+    ``packages/grafana-api-clients/src/generator/commands.ts`` is build-time
+    tooling: it runs codegen commands from developer-authored ``Variant``
+    constants (``variant.generateCommand``) and never handles runtime or user
+    input. The upstream detect-child-process rule treats every function
+    parameter as attacker-controlled and flags those commands. Only the
+    detect-child-process rule inside that generator file is suppressed; runtime
+    child_process calls and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _DETECT_CHILD_PROCESS_RULE
+    ):
+        return False
+    return _GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH_PATTERN.search(path) is not None
+
+
+def is_non_production_settings_missing_throttle_config(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress a missing-throttle-config finding in non-production settings.
+
+    The upstream Django rule flags any ``REST_FRAMEWORK`` configuration that
+    does not define ``DEFAULT_THROTTLE_RATES``. CI, test and development Django
+    settings modules (``settings_ci.py``, ``settings_test.py``,
+    ``settings_dev.py``, and their prefixed or split-layout equivalents) are
+    never served in production, so a missing default throttle there has no
+    runtime DoS exposure. Only the missing-throttle-config rule inside such a
+    non-production settings module is suppressed; production settings modules
+    and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _MISSING_THROTTLE_CONFIG_RULE
+    ):
+        return False
+    return _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN.search(path) is not None
+
+
+def _strip_go_comments_and_literals(source: str) -> str:
+    """Blank Go comments and string/rune literals by replacing each with a space."""
+    result: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        next_char = source[index + 1] if index + 1 < length else ""
+        if char == "/" and next_char == "/":
+            while index < length and source[index] not in "\r\n":
+                index += 1
+            result.append(" ")
+            continue
+        if char == "/" and next_char == "*":
+            index += 2
+            while index < length:
+                if (
+                    source[index] == "*"
+                    and index + 1 < length
+                    and source[index + 1] == "/"
+                ):
+                    index += 2
+                    break
+                if source[index] in "\r\n":
+                    result.append(source[index])
+                index += 1
+            result.append(" ")
+            continue
+        if char in ('"', "'", "`"):
+            quote = char
+            index += 1
+            while index < length:
+                if quote != "`" and source[index] == "\\":
+                    index += 2
+                    continue
+                if source[index] == quote:
+                    index += 1
+                    break
+                if source[index] in "\r\n":
+                    if quote != "`":
+                        break
+                    result.append(source[index])
+                index += 1
+            result.append(" ")
+            continue
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
+def _go_call_arguments(source: str, open_paren: int) -> list[str] | None:
+    """Split the top-level arguments of a Go call whose `(` is at open_paren."""
+    arguments: list[str] = []
+    depth = 0
+    argument_start = open_paren + 1
+    index = open_paren + 1
+    while index < len(source):
+        char = source[index]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                if char != ")":
+                    return None
+                argument = source[argument_start:index]
+                if argument.strip() != "" or arguments:
+                    arguments.append(argument)
+                return arguments
+            depth -= 1
+        elif char == "," and depth == 0:
+            arguments.append(source[argument_start:index])
+            argument_start = index + 1
+        index += 1
+    return None
+
+
+def _go_assignment_targets_variable(source: str, variable: str) -> bool:
+    """Return whether a Go assignment statement rebinds variable on its LHS."""
+    for match in _GO_ASSIGNMENT_OPERATOR_PATTERN.finditer(source):
+        statement_start = (
+            max(
+                source.rfind("\n", 0, match.start()),
+                source.rfind(";", 0, match.start()),
+                source.rfind("{", 0, match.start()),
+                source.rfind("}", 0, match.start()),
+            )
+            + 1
+        )
+        targets_source = source[statement_start : match.start()].strip()
+        targets_source = _GO_LEADING_STATEMENT_KEYWORDS_PATTERN.sub("", targets_source)
+        targets = [target.strip() for target in targets_source.split(",")]
+        if variable in targets:
+            return True
+    return False
+
+
+def _go_call_receives_variable(source: str, variable: str) -> bool:
+    """Return whether a non-builtin Go call takes variable as an argument."""
+    for match in _GO_CALL_START_PATTERN.finditer(source):
+        call_name = re.sub(r"\s+", "", match.group(1))
+        last_name = call_name.split(".")[-1]
+        if (
+            call_name in _GO_NON_CALL_KEYWORDS
+            or last_name in _GO_NON_CALL_KEYWORDS
+            or call_name in _GO_NON_MUTATING_MAP_CALLS
+        ):
+            continue
+        if (
+            _GO_DEFERRED_OR_CONCURRENT_CALL_PATTERN.search(source[: match.start()])
+            is not None
+        ):
+            continue
+        arguments = _go_call_arguments(source, match.end() - 1)
+        if arguments is None:
+            continue
+        for argument in arguments:
+            compact = re.sub(r"\s+", "", argument)
+            if compact in (variable, f"&{variable}"):
+                return True
+    return False
+
+
+def _go_empty_map_initialization_line(
+    source_lines: list[str], variable: str
+) -> int | None:
+    """Return the line index initializing variable as an empty Go map."""
+    pattern = re.compile(
+        rf"^\s*(?:var\s+)?{re.escape(variable)}\s*(?::=|=)\s*"
+        rf"(?:map\s*\[[^\]\n]+\][^{{}}\n]*\{{\s*\}}"
+        rf"|make\s*\(\s*map\s*\[[^\]\n]+\][^,()\n]*\))"
+    )
+    for index, line in enumerate(source_lines):
+        if pattern.match(line) is not None:
+            return index
+    return None
+
+
+def _go_map_range_loop_line(source_lines: list[str], variable: str) -> int | None:
+    """Return the line index of the Go range loop over variable."""
+    pattern = re.compile(rf"^\s*for\b[^\n{{}}]*\brange\s+{re.escape(variable)}\b")
+    for index, line in enumerate(source_lines):
+        if pattern.match(line) is not None:
+            return index
+    return None
+
+
+def is_helper_populated_go_map_iterate_over_empty_map(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress an iterate-over-empty-map finding for a helper-populated map.
+
+    The upstream Trail of Bits Go rule flags a map initialized empty and then
+    iterated with `range`, unless it sees direct index writes, increments,
+    decrements or Unmarshal into the map. Go maps are reference values, so
+    passing the map to a helper function lets the callee populate it and the
+    map is no longer statically empty at iteration. Only the
+    iterate-over-empty-map rule, only a matching empty map initialization and
+    range loop over the captured `$C` variable, and only when that variable is
+    passed as an argument to a non-builtin function call before the loop (not
+    through `defer` or `go`) are suppressed; other calls, variable reuse and
+    every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _ITERATE_OVER_EMPTY_MAP_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    lines = extra.get("lines")
+    if not isinstance(lines, str) or lines.strip() == "":
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    map_metavar = metavars.get("$C")
+    if not isinstance(map_metavar, dict):
+        return False
+    variable = map_metavar.get("abstract_content")
+    if (
+        not isinstance(variable, str)
+        or _GO_IDENTIFIER_PATTERN.fullmatch(variable) is None
+    ):
+        return False
+    source_lines = lines.splitlines()
+    initialization_line = _go_empty_map_initialization_line(source_lines, variable)
+    if initialization_line is None:
+        return False
+    range_loop_line = _go_map_range_loop_line(source_lines, variable)
+    if range_loop_line is None or range_loop_line <= initialization_line:
+        return False
+    between = _strip_go_comments_and_literals(
+        "\n".join(source_lines[initialization_line + 1 : range_loop_line])
+    )
+    if between.strip() == "":
+        return False
+    if _go_assignment_targets_variable(between, variable):
+        return False
+    if re.search(rf"\bclear\s*\(\s*{re.escape(variable)}\s*\)", between) is not None:
+        return False
+    return _go_call_receives_variable(between, variable)
+
+
 def _is_http_response_bad_request_call(call: ast.Call) -> bool:
     """Return True when the call constructs a Django HttpResponseBadRequest."""
     if isinstance(call.func, ast.Name):
@@ -2147,6 +2547,10 @@ def parse_results(
             vulnerability, vulnerability_path or ""
         ):
             continue
+        if is_build_time_codegen_detect_child_process(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
         if is_firebase_iid_weak_rsa(vulnerability, vulnerability_path or ""):
             continue
         if is_standard_executable_permissions_insecure_file_permissions(vulnerability):
@@ -2174,6 +2578,14 @@ def parse_results(
         if is_static_sql_function_extends_custom_expression(vulnerability):
             continue
         if is_exception_message_direct_use_httpresponse(vulnerability):
+            continue
+        if is_helper_populated_go_map_iterate_over_empty_map(vulnerability):
+            continue
+        if is_non_production_settings_missing_throttle_config(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_static_select_avoid_query_set_extra(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
             continue
