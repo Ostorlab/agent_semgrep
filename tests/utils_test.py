@@ -5937,3 +5937,192 @@ def testParseResults_whenOtherRuleInGeneratorCommands_keepsFinding() -> None:
     result = list(utils.parse_results(json_output))
 
     assert len(result) == 1
+
+
+# Django controls its CI/test/development environment through dedicated settings
+# modules (for example `settings_ci.py`). The upstream missing-throttle-config
+# rule flags any `REST_FRAMEWORK` assignment without default throttles, including
+# these non-production settings modules that are never served at runtime. Only
+# that rule inside a non-production settings module is suppressed; production
+# settings modules and every other rule stay reportable.
+MISSING_THROTTLE_CONFIG_CHECK_ID = (
+    "python.django.security.audit.django-rest-framework."
+    "missing-throttle-config.missing-throttle-config"
+)
+MISSING_THROTTLE_CONFIG_LINES = "REST_FRAMEWORK = {"
+
+
+def _missing_throttle_config_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = MISSING_THROTTLE_CONFIG_CHECK_ID,
+    lines: str = MISSING_THROTTLE_CONFIG_LINES,
+) -> dict[str, Any]:
+    """Build a semgrep missing-throttle-config finding at the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 232, "col": 1},
+        "end": {"line": 232, "col": 1 + len(lines.encode("utf-8"))},
+        "extra": {
+            "message": (
+                "Django REST framework configuration is missing default rate- "
+                "limiting options. This could inadvertently allow resource "
+                "starvation or Denial of Service (DoS) attacks. Add "
+                "'DEFAULT_THROTTLE_CLASSES' and 'DEFAULT_THROTTLE_RATES' "
+                "to add rate-limiting to your application."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["django"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ostorlab/settings_ci.py",
+        "reporting_engine/ostorlab/settings_dev.py",
+        "reporting_engine/ostorlab/settings_test.py",
+        "project/settings_testing.py",
+        "project/test_settings.py",
+        "project/settings/ci.py",
+        (
+            "/code/ogle_reporting_engine_7fa89157baf0e75ba9147baf7c467eb719fba13d/"
+            "reporting_engine/ostorlab/settings_ci.py"
+        ),
+    ],
+)
+def testIsNonProductionSettingsMissingThrottleConfig_whenCiTestSettings_returnsTrue(
+    path: str,
+) -> None:
+    """CI, test and development settings modules are not production runtime."""
+    vulnerability = _missing_throttle_config_vulnerability(path)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "reporting_engine/ostorlab/settings.py",
+        "reporting_engine/ostorlab/settings_production.py",
+        "reporting_engine/ostorlab/settings_prod.py",
+        "reporting_engine/ostorlab/settings_base.py",
+        "reporting_engine/ostorlab/settings_common.py",
+        "src/settings.py",
+        "src/configuration.py",
+        "src/settings_city.py",
+        "src/settings_ci.py.bak",
+        "src/settings_ci/__init__.py",
+        "tests/test_settings_ci.py",
+        "/code/ogle_reporting_engine_abc123/reporting_engine/ostorlab/settings.py",
+    ],
+)
+def testIsNonProductionSettingsMissingThrottleConfig_whenProductionOrOtherPath_returnsFalse(
+    path: str,
+) -> None:
+    """Production settings modules and lookalike paths remain reportable."""
+    vulnerability = _missing_throttle_config_vulnerability(path)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the missing-throttle-config rule is suppressed."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(
+        path, check_id="python.django.security.audit.no-csrf-exempt.no-csrf-exempt"
+    )
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenPathMissing_returnsFalse() -> (
+    None
+):
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _missing_throttle_config_vulnerability(None)
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, "")
+        is False
+    )
+
+
+def testIsNonProductionSettingsMissingThrottleConfig_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_non_production_settings_missing_throttle_config(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenCiSettingsMissingThrottleConfig_suppressesFinding() -> None:
+    """The ticket's CI settings finding is suppressed end to end."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    json_output = {
+        "results": [_missing_throttle_config_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenCiSettingsFileScan_suppressesFinding() -> None:
+    """A file scan carries the settings path on the top-level json output."""
+    json_output = {
+        "path": "reporting_engine/ostorlab/settings_ci.py",
+        "results": [_missing_throttle_config_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenProductionSettingsMissingThrottleConfig_keepsFinding() -> None:
+    """The same rule in production settings remains reported."""
+    path = "reporting_engine/ostorlab/settings_production.py"
+    json_output = {
+        "results": [_missing_throttle_config_vulnerability(path)],
+    }
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
+    assert result[0].entry.title == "Missing Throttle Config"
+
+
+def testParseResults_whenOtherRuleInCiSettings_keepsFinding() -> None:
+    """Another rule in the CI settings module stays reported."""
+    path = "reporting_engine/ostorlab/settings_ci.py"
+    vulnerability = _missing_throttle_config_vulnerability(
+        path, check_id="python.django.security.audit.no-csrf-exempt.no-csrf-exempt"
+    )
+    json_output = {"results": [vulnerability]}
+
+    result = list(utils.parse_results(json_output))
+
+    assert len(result) == 1
