@@ -401,6 +401,19 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 )
 
+# Grafana's API client generator is build-time tooling: its `commands.ts`
+# executes developer-configured codegen commands with `execSync`
+# (`variant.generateCommand`), where the variant comes from the hardcoded OSS /
+# ENTERPRISE constants in `variants.ts`, never runtime or user input. The
+# upstream detect-child-process taint rule treats every function parameter as
+# attacker-controlled and flags the generator's child_process calls. Only that
+# rule inside the generator's commands.ts file is suppressed; runtime
+# child_process calls and every other rule stay reportable.
+_DETECT_CHILD_PROCESS_RULE = "detect-child-process"
+_GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH_PATTERN = re.compile(
+    r"(?:^|/)packages/grafana-api-clients/src/generator/commands\.ts$"
+)
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -1983,6 +1996,27 @@ def is_static_sql_function_extends_custom_expression(
     return function_name is not None and has_output_field is True
 
 
+def is_build_time_codegen_detect_child_process(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress detect-child-process findings in the build-time API client generator.
+
+    ``packages/grafana-api-clients/src/generator/commands.ts`` is build-time
+    tooling: it runs codegen commands from developer-authored ``Variant``
+    constants (``variant.generateCommand``) and never handles runtime or user
+    input. The upstream detect-child-process rule treats every function
+    parameter as attacker-controlled and flags those commands. Only the
+    detect-child-process rule inside that generator file is suppressed; runtime
+    child_process calls and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _DETECT_CHILD_PROCESS_RULE
+    ):
+        return False
+    return _GRAFANA_API_CLIENTS_GENERATOR_COMMANDS_PATH_PATTERN.search(path) is not None
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2064,6 +2098,10 @@ def parse_results(
         ):
             continue
         if is_unit_test_file_unknown_value_with_script_tag(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_build_time_codegen_detect_child_process(
             vulnerability, vulnerability_path or ""
         ):
             continue
