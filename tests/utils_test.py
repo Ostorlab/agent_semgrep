@@ -638,6 +638,10 @@ ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING = '"Access token refused: %s"'
         (DELETED_CREDENTIAL_ID_FP_LINES, DELETED_CREDENTIAL_ID_FP_FORMAT_STRING),
         (ACCESS_TOKEN_REFUSED_FP_LINES, ACCESS_TOKEN_REFUSED_FP_FORMAT_STRING),
         (
+            'logger.warning("Access token refused: %s", Exc)',
+            '"Access token refused: %s"',
+        ),
+        (
             (
                 'logger.exception("delete_test_credential failed for test_credential_id=%s", '
                 "credential.test_credential_id)"
@@ -5530,6 +5534,8 @@ def testIsExceptionMessageDirectUseHttpresponse_whenTicketSnippet_returnsTrue() 
         'HttpResponseBadRequest(f"Processing failed: {ex}")',
         'HttpResponseBadRequest(f"Processing failed: {err}")',
         'HttpResponseBadRequest(f"Processing failed: {exception}")',
+        'HttpResponseBadRequest(f"Processing failed: {Exc}")',
+        'HttpResponseBadRequest(f"Processing failed: {ERROR}")',
         'django.http.HttpResponseBadRequest(f"Missing file in request: {exc}")',
         'HttpResponseBadRequest(f"Missing file {exc} in request")',
         'HttpResponseBadRequest(f"Failed: {exc}")',

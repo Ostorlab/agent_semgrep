@@ -126,9 +126,7 @@ _LOGGER_CREDENTIAL_EVENT_FORMAT_PATTERN = re.compile(
     r"(?:was\s+)?(?:refused|rejected|denied|invalid|expired|missing|not\s+found|"
     r"failed|revoked|required)\b"
 )
-_LOGGER_EXCEPTION_VARIABLE_NAMES = frozenset(
-    {"e", "ex", "exc", "err", "error", "exception"}
-)
+_EXCEPTION_VARIABLE_NAMES = frozenset({"e", "ex", "exc", "err", "error", "exception"})
 
 # The upstream unsafe-formatstring taint rule (CWE-134) has two sinks: a browser
 # `console.$LOG(...)` call and a server-side `$UTIL.format(...)` call. Forging a
@@ -413,7 +411,6 @@ _SQL_FUNCTION_NAME_PATTERN = re.compile(
 # reportable.
 _DIRECT_USE_OF_HTTPRESPONSE_RULE = "direct-use-of-httpresponse"
 _HTTP_RESPONSE_BAD_REQUEST_NAME = "HttpResponseBadRequest"
-_EXCEPTION_VARIABLE_NAMES = frozenset({"e", "ex", "exc", "err", "error", "exception"})
 
 
 RISK_RATING_MAPPING = {
@@ -964,7 +961,7 @@ def _is_logger_identifier_argument(expression: ast.expr) -> bool:
 def _is_logger_exception_argument(expression: ast.expr) -> bool:
     return (
         isinstance(expression, ast.Name)
-        and expression.id.lower() in _LOGGER_EXCEPTION_VARIABLE_NAMES
+        and expression.id.lower() in _EXCEPTION_VARIABLE_NAMES
     )
 
 
@@ -2023,7 +2020,7 @@ def _is_exception_only_fstring(node: ast.AST) -> bool:
             return False
         if (
             not isinstance(value.value, ast.Name)
-            or value.value.id not in _EXCEPTION_VARIABLE_NAMES
+            or value.value.id.lower() not in _EXCEPTION_VARIABLE_NAMES
         ):
             return False
         has_exception_interpolation = True
