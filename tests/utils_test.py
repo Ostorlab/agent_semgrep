@@ -7045,15 +7045,42 @@ def testIsExampleDirectoryDetectedPrivateKey_whenExamplesTlsKey_returnsTrue() ->
         "examples/tls.key",
         "example/tls.key",
         "infra/bus/examples/tls.pem",
+        "examples/client.p12",
+        "example/cert.pfx",
+        "infra/bus/examples/keystore.jks",
+        "infra/bus/examples/TLS.PEM",
+        "examples/sample_private_key",
+        "examples/fake-tls-key.txt",
     ],
 )
-def testIsExampleDirectoryDetectedPrivateKey_whenExamplePath_returnsTrue(
+def testIsExampleDirectoryDetectedPrivateKey_whenExampleKeyMaterial_returnsTrue(
     path: str,
 ) -> None:
-    """Example directories are suppressed for this rule."""
+    """Key-material files in example directories are suppressed for this rule."""
     vulnerability = _detected_private_key_vulnerability(path)
 
     assert utils.is_example_directory_detected_private_key(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/bus/examples/deploy.values.yaml",
+        "docs/examples/settings.json",
+        "examples/configure.py",
+        "example/notes.md",
+        "examples/README.txt",
+        "examples/example_config.yaml",
+        "examples/sample_config.json",
+    ],
+)
+def testIsExampleDirectoryDetectedPrivateKey_whenExampleConfigOrScript_returnsFalse(
+    path: str,
+) -> None:
+    """Example config and script files that embed a PEM block stay reportable."""
+    vulnerability = _detected_private_key_vulnerability(path)
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is False
 
 
 @pytest.mark.parametrize(
@@ -7143,6 +7170,28 @@ def testParseResults_whenDetectedPrivateKeyFileScanExampleDirectory_suppressesFi
     }
 
     assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/examples/settings.json",
+        "examples/deploy.values.yaml",
+        "examples/configure.py",
+    ],
+)
+def testParseResults_whenDetectedPrivateKeyInExampleConfig_keepsFinding(
+    path: str,
+) -> None:
+    """A config or script in an example directory that embeds a PEM stays reported."""
+    json_output = {
+        "results": [_detected_private_key_vulnerability(path)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Detected Private Key"
 
 
 def testParseResults_whenDetectedPrivateKeyInProductionFile_keepsFinding() -> None:
