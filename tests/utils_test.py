@@ -6986,3 +6986,237 @@ def testParseResults_whenOtherRuleInExampleScript_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Eval"
+
+
+DETECTED_PRIVATE_KEY_CHECK_ID = (
+    "generic.secrets.security.detected-private-key.detected-private-key"
+)
+DETECTED_PRIVATE_KEY_LINES = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIIEpAIBAAKCAQEAr7e/CAL0y6CW8IfOS4TDWfeBjZT5csC7Shb3c43WPX9wSR5T"
+)
+
+
+def _detected_private_key_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = DETECTED_PRIVATE_KEY_CHECK_ID,
+    lines: str = DETECTED_PRIVATE_KEY_LINES,
+) -> dict[str, Any]:
+    """Build a detected-private-key finding for the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 1, "col": 1},
+        "end": {"line": 2, "col": 34},
+        "extra": {
+            "message": (
+                "Private Key detected. This is a sensitive credential and should "
+                "not be hardcoded here. Instead, store this in a separate, "
+                "private file."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["secrets"],
+                "impact": "MEDIUM",
+                "references": [
+                    "https://owasp.org/Top10/A07_2021-Identification_and_Authentication_Failures"
+                ],
+            },
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsExampleDirectoryDetectedPrivateKey_whenExamplesTlsKey_returnsTrue() -> None:
+    """The reported example TLS key is a throwaway local credential."""
+    path = "infra/bus/examples/tls.key"
+    vulnerability = _detected_private_key_vulnerability(path)
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/bus/examples/tls.key",
+        "/code/ogle_reporting_engine_abc123/infra/bus/examples/tls.key",
+        "examples/tls.key",
+        "example/tls.key",
+        "infra/bus/examples/tls.pem",
+        "examples/client.p12",
+        "example/cert.pfx",
+        "infra/bus/examples/keystore.jks",
+        "infra/bus/examples/TLS.PEM",
+        "examples/sample_private_key",
+        "examples/fake-tls-key.txt",
+    ],
+)
+def testIsExampleDirectoryDetectedPrivateKey_whenExampleKeyMaterial_returnsTrue(
+    path: str,
+) -> None:
+    """Key-material files in example directories are suppressed for this rule."""
+    vulnerability = _detected_private_key_vulnerability(path)
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/bus/examples/deploy.values.yaml",
+        "docs/examples/settings.json",
+        "examples/configure.py",
+        "example/notes.md",
+        "examples/README.txt",
+        "examples/example_config.yaml",
+        "examples/sample_config.json",
+    ],
+)
+def testIsExampleDirectoryDetectedPrivateKey_whenExampleConfigOrScript_returnsFalse(
+    path: str,
+) -> None:
+    """Example config and script files that embed a PEM block stay reportable."""
+    vulnerability = _detected_private_key_vulnerability(path)
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/bus/tls.key",
+        "reporting_engine/tls.key",
+        "infra/bus/examples_old/tls.key",
+        "infra/bus/myexamples/tls.key",
+        "infra/bus/examples.py",
+        "infra/bus/example.key",
+    ],
+)
+def testIsExampleDirectoryDetectedPrivateKey_whenProductionPath_returnsFalse(
+    path: str,
+) -> None:
+    """Production paths and lookalike names remain reportable."""
+    vulnerability = _detected_private_key_vulnerability(path)
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is False
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "detected-private-key",
+        DETECTED_PRIVATE_KEY_CHECK_ID,
+    ],
+)
+def testIsExampleDirectoryDetectedPrivateKey_whenBareOrRegistryCheckId_returnsTrue(
+    check_id: str,
+) -> None:
+    """Both the local bare id and the registry id end in detected-private-key."""
+    path = "infra/bus/examples/tls.key"
+    vulnerability = _detected_private_key_vulnerability(path, check_id=check_id)
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is True
+
+
+def testIsExampleDirectoryDetectedPrivateKey_whenOtherRule_returnsFalse() -> None:
+    """Only detected-private-key is suppressed inside an example directory."""
+    path = "infra/bus/examples/tls.key"
+    vulnerability = _detected_private_key_vulnerability(
+        path,
+        check_id="generic.secrets.security.detected-google-api-key.detected-google-api-key",
+    )
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is False
+
+
+def testIsExampleDirectoryDetectedPrivateKey_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _detected_private_key_vulnerability("infra/bus/examples/tls.key")
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, "") is False
+
+
+def testIsExampleDirectoryDetectedPrivateKey_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = "infra/bus/examples/tls.key"
+    vulnerability = _detected_private_key_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert utils.is_example_directory_detected_private_key(vulnerability, path) is False
+
+
+def testParseResults_whenDetectedPrivateKeyInExampleDirectory_suppressesFinding() -> (
+    None
+):
+    """The reported example TLS key finding is suppressed end to end."""
+    path = "infra/bus/examples/tls.key"
+    json_output = {
+        "results": [_detected_private_key_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenDetectedPrivateKeyFileScanExampleDirectory_suppressesFinding() -> (
+    None
+):
+    """A file scan carries the example key path on the top-level output."""
+    path = "infra/bus/examples/tls.key"
+    json_output = {
+        "path": path,
+        "results": [_detected_private_key_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/examples/settings.json",
+        "examples/deploy.values.yaml",
+        "examples/configure.py",
+    ],
+)
+def testParseResults_whenDetectedPrivateKeyInExampleConfig_keepsFinding(
+    path: str,
+) -> None:
+    """A config or script in an example directory that embeds a PEM stays reported."""
+    json_output = {
+        "results": [_detected_private_key_vulnerability(path)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Detected Private Key"
+
+
+def testParseResults_whenDetectedPrivateKeyInProductionFile_keepsFinding() -> None:
+    """The same rule in production code stays reported."""
+    path = "infra/bus/tls.key"
+    json_output = {
+        "results": [_detected_private_key_vulnerability(path)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Detected Private Key"
+
+
+def testParseResults_whenOtherRuleInExampleDirectory_keepsFinding() -> None:
+    """Another rule in an example directory stays reported."""
+    path = "infra/bus/examples/tls.key"
+    vulnerability = _detected_private_key_vulnerability(
+        path,
+        check_id="generic.secrets.security.detected-google-api-key.detected-google-api-key",
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Detected Google Api Key"

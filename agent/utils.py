@@ -203,6 +203,23 @@ _PYTHON_TEST_OR_EXAMPLE_PATH_PATTERN = re.compile(
     r"|(?:^|/)(?:(?:tests?|examples?)(?:_[^/]*)?|[^/]*_(?:test|example))\.py$"
 )
 
+# The upstream detected-private-key rule matches any PEM private-key block
+# with sufficient entropy, regardless of where the file lives. A generated
+# example or fixture key file committed under an `examples/` tree is a
+# throwaway local credential, not an application secret. Only that rule on
+# key-material files (or explicitly sample-named keys) inside an example
+# directory is suppressed; example config/script files that merely embed a PEM
+# block, production paths, lookalike directories and every other rule stay
+# reportable.
+_DETECTED_PRIVATE_KEY_RULE = "detected-private-key"
+_EXAMPLE_DIRECTORY_PATH_PATTERN = re.compile(r"(?:^|/)examples?/")
+_PRIVATE_KEY_MATERIAL_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks")
+_SAMPLE_KEY_NAME_PATTERN = re.compile(
+    r"(?:example|sample|dummy|fake).*(?:key|secret|tls|cert|private)"
+    r"|(?:key|secret|tls|cert|private).*(?:example|sample|dummy|fake)",
+    re.IGNORECASE,
+)
+
 # The upstream insecure-file-permissions rule flags any group/other execute
 # bit, including the conventional 0755 of an executable script or shim. Its
 # suggested 0644 mode is equally world-readable, so for a file meant to be
@@ -1240,6 +1257,34 @@ def is_example_or_test_script_unverified_ssl_context(
     ):
         return False
     return _PYTHON_TEST_OR_EXAMPLE_PATH_PATTERN.search(path) is not None
+
+
+def is_example_directory_detected_private_key(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress a detected-private-key finding on a key file in an example directory.
+
+    The upstream detected-private-key rule matches any PEM private-key block
+    with sufficient entropy regardless of where the file lives. A generated
+    example or fixture key file committed under an ``examples/`` tree is a
+    throwaway local credential, not an application secret. The path alone is
+    not enough: only the detected-private-key rule on key-material files
+    (``.key``, ``.pem``, ``.p12``, ``.pfx``, ``.jks``) or explicitly sample-named
+    keys inside an example directory is suppressed. Example config or script
+    files that merely embed a PEM block, production paths, lookalike
+    directories and every other rule stay reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _DETECTED_PRIVATE_KEY_RULE
+    ):
+        return False
+    if _EXAMPLE_DIRECTORY_PATH_PATTERN.search(path) is None:
+        return False
+    filename = path.rsplit("/", 1)[-1].lower()
+    return filename.endswith(_PRIVATE_KEY_MATERIAL_SUFFIXES) or (
+        _SAMPLE_KEY_NAME_PATTERN.search(filename) is not None
+    )
 
 
 def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
@@ -2603,6 +2648,10 @@ def parse_results(
         ):
             continue
         if is_example_or_test_script_unverified_ssl_context(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_example_directory_detected_private_key(
             vulnerability, vulnerability_path or ""
         ):
             continue
