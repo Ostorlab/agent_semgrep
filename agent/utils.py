@@ -142,6 +142,18 @@ _CONSOLE_LOG_CALL_PATTERN = re.compile(r"\bconsole\s*\.\s*[A-Za-z_$][\w$]*\s*\("
 _CI_WORKFLOW_PATH_PATTERN = re.compile(r"(?:^|/)\.github/workflows/")
 _CI_EMBEDDED_SOURCE_FP_RULE = "express-sequelize-injection"
 
+# The upstream GitHub Actions run-shell-injection rule flags every listed
+# `github` context interpolated in a `run:` step, without distinguishing
+# maintainer-controlled values from attacker-controlled ones. `github.base_ref`
+# is the pull request's target branch in the base repository — chosen by the
+# repository maintainers, not by the pull-request author, who controls
+# `github.head_ref` or `github.event.*`. Only a run step whose every
+# `${{ ... }}` interpolation is `github.base_ref` is suppressed; any
+# attacker-controlled or unknown expression keeps the finding reportable.
+_RUN_SHELL_INJECTION_RULE = "run-shell-injection"
+_GITHUB_EXPRESSION_PATTERN = re.compile(r"\$\{\{(?P<expression>.*?)\}\}", re.DOTALL)
+_MAINTAINER_CONTROLLED_GITHUB_CONTEXTS = frozenset({"github.base_ref"})
+
 # The JDK ships its Nashorn JavaScript engine as bundled resources under
 # `org/openjdk/nashorn/internal/runtime/resources/` (for example parser.js, the
 # engine's own regex-literal parser). The upstream eval-detected rule flags every
@@ -1156,6 +1168,49 @@ def is_ci_workflow_path_finding(vulnerability: dict[str, Any]) -> bool:
         return False
     path = str(vulnerability.get("path", ""))
     return _CI_WORKFLOW_PATH_PATTERN.search(path) is not None
+
+
+def is_maintainer_controlled_context_run_shell_injection(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a run-shell-injection finding that only interpolates github.base_ref.
+
+    The upstream GitHub Actions injection rule flags every listed ``github``
+    context interpolated in a ``run:`` step, without distinguishing
+    maintainer-controlled values from attacker-controlled ones. ``github.base_ref``
+    is the pull request's target branch in the base repository, selected by the
+    repository maintainers rather than the pull-request author. Only a run step
+    in which every interpolation is ``github.base_ref`` is suppressed; any
+    ``github.head_ref``, ``github.event.*``, ``inputs.*`` or other expression
+    keeps the finding reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _RUN_SHELL_INJECTION_RULE
+    ):
+        return False
+    extra = vulnerability.get("extra")
+    if not isinstance(extra, dict):
+        return False
+    metavars = extra.get("metavars")
+    if not isinstance(metavars, dict):
+        return False
+    shell = metavars.get("$SHELL")
+    if not isinstance(shell, dict):
+        return False
+    shell_content = shell.get("abstract_content")
+    if not isinstance(shell_content, str):
+        return False
+    expressions = [
+        match.group("expression").strip()
+        for match in _GITHUB_EXPRESSION_PATTERN.finditer(shell_content)
+    ]
+    if len(expressions) == 0:
+        return False
+    return all(
+        expression in _MAINTAINER_CONTROLLED_GITHUB_CONTEXTS
+        for expression in expressions
+    )
 
 
 def is_nashorn_engine_resource_eval_detected(
@@ -2698,6 +2753,8 @@ def parse_results(
         if is_static_select_avoid_query_set_extra(vulnerability):
             continue
         if is_ci_workflow_path_finding(vulnerability):
+            continue
+        if is_maintainer_controlled_context_run_shell_injection(vulnerability):
             continue
         if is_scoped_message_handler_insufficient_postmessage_origin_validation(
             vulnerability

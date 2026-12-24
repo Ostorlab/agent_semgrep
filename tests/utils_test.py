@@ -7220,3 +7220,275 @@ def testParseResults_whenOtherRuleInExampleDirectory_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Detected Google Api Key"
+
+
+RUN_SHELL_INJECTION_CHECK_ID = (
+    "yaml.github-actions.security.run-shell-injection.run-shell-injection"
+)
+RUN_SHELL_INJECTION_BASE_REF_LINES = (
+    "        run: |\n"
+    '          node scripts/check-i18n.mjs $(git diff --name-only "origin/'
+    '${{ github.base_ref }}...HEAD")'
+)
+RUN_SHELL_INJECTION_BASE_REF_SHELL = (
+    "\n"
+    "          node scripts/check-i18n.mjs $(git diff --name-only "
+    '"origin/${{ github.base_ref }}...HEAD")\n'
+    "\n"
+)
+
+
+def _run_shell_injection_vulnerability(
+    path: str | None = ".github/workflows/i18n.yml",
+    *,
+    check_id: str = RUN_SHELL_INJECTION_CHECK_ID,
+    shell: str = RUN_SHELL_INJECTION_BASE_REF_SHELL,
+) -> dict[str, Any]:
+    """Build a run-shell-injection finding with the matched run script."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 23, "col": 9},
+        "end": {"line": 25, "col": 2},
+        "extra": {
+            "message": (
+                "Using variable interpolation `${{...}}` with `github` context "
+                "data in a `run:` step could allow an attacker to inject their "
+                "own code into the runner."
+            ),
+            "lines": RUN_SHELL_INJECTION_BASE_REF_LINES,
+            "metavars": {"$SHELL": {"abstract_content": shell}},
+            "metadata": {
+                "technology": ["github-actions"],
+                "impact": "HIGH",
+                "references": [],
+            },
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenOnlyBaseRef_returnsTrue() -> (
+    None
+):
+    """The reported i18n workflow finding interpolates only github.base_ref."""
+    vulnerability = _run_shell_injection_vulnerability()
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is True
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenRepeatedBaseRef_returnsTrue() -> (
+    None
+):
+    """Several base_ref interpolations in the same run step are all safe."""
+    shell = 'echo "${{ github.base_ref }}" "${{ github.base_ref }}"\n'
+    vulnerability = _run_shell_injection_vulnerability(shell=shell)
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is True
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenExpressionWithoutSpaces_returnsTrue() -> (
+    None
+):
+    """Whitespace inside the GitHub expression delimiters is optional."""
+    shell = 'echo "origin/${{github.base_ref}}...HEAD"\n'
+    vulnerability = _run_shell_injection_vulnerability(shell=shell)
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    ["run-shell-injection", RUN_SHELL_INJECTION_CHECK_ID],
+)
+def testIsMaintainerControlledContextRunShellInjection_whenBareOrRegistryCheckId_returnsTrue(
+    check_id: str,
+) -> None:
+    """Both the local bare id and the registry id end in run-shell-injection."""
+    vulnerability = _run_shell_injection_vulnerability(check_id=check_id)
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "shell",
+    [
+        (
+            "\n          node scripts/check-i18n.mjs $(git diff --name-only "
+            '"origin/${{ github.head_ref }}...HEAD")\n\n'
+        ),
+        '\n          echo "${{ github.event.pull_request.title }}"\n\n',
+        '\n          echo "${{ github.event.issue.body }}"\n\n',
+        '\n          echo "${{ github.ref }}"\n\n',
+        '\n          echo "${{ github.ref_name }}"\n\n',
+        '\n          echo "${{ inputs.branch }}"\n\n',
+        "\n          echo \"${{ github.base_ref || 'main' }}\"\n\n",
+        ('\n          echo "${{ github.base_ref }}" "${{ github.head_ref }}"\n\n'),
+        '\n          echo "no interpolation"\n\n',
+        "\n",
+    ],
+)
+def testIsMaintainerControlledContextRunShellInjection_whenUnsafeOrNoExpression_returnsFalse(
+    shell: str,
+) -> None:
+    """Any attacker-controlled expression or no expression stays reportable."""
+    vulnerability = _run_shell_injection_vulnerability(shell=shell)
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only the run-shell-injection rule is suppressed."""
+    vulnerability = _run_shell_injection_vulnerability(
+        check_id="yaml.github-actions.security.pull-request-target.pull-request-target"
+    )
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    vulnerability = _run_shell_injection_vulnerability()
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenExtraMissing_returnsFalse() -> (
+    None
+):
+    """A finding without extra metadata is never suppressed."""
+    vulnerability = _run_shell_injection_vulnerability()
+    del vulnerability["extra"]
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenMetavarsMissing_returnsFalse() -> (
+    None
+):
+    """A finding without metavariables cannot establish the interpolations."""
+    vulnerability = _run_shell_injection_vulnerability()
+    del vulnerability["extra"]["metavars"]
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenShellMetavarMissing_returnsFalse() -> (
+    None
+):
+    """A finding without the captured run shell is never suppressed."""
+    vulnerability = _run_shell_injection_vulnerability()
+    del vulnerability["extra"]["metavars"]["$SHELL"]
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenShellContentMissing_returnsFalse() -> (
+    None
+):
+    """A shell metavariable without captured content is never suppressed."""
+    vulnerability = _run_shell_injection_vulnerability()
+    del vulnerability["extra"]["metavars"]["$SHELL"]["abstract_content"]
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testIsMaintainerControlledContextRunShellInjection_whenShellContentNotString_returnsFalse() -> (
+    None
+):
+    """Malformed shell metavariable content stays reportable."""
+    vulnerability = _run_shell_injection_vulnerability()
+    vulnerability["extra"]["metavars"]["$SHELL"]["abstract_content"] = None
+
+    assert (
+        utils.is_maintainer_controlled_context_run_shell_injection(vulnerability)
+        is False
+    )
+
+
+def testParseResults_whenOnlyBaseRefRunShellInjection_suppressesFinding() -> None:
+    """The reported github.base_ref workflow finding is suppressed end to end."""
+    json_output = {
+        "results": [_run_shell_injection_vulnerability()],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenHeadRefRunShellInjection_keepsFinding() -> None:
+    """The same rule on the attacker-controlled head_ref stays reported."""
+    shell = (
+        "\n          node scripts/check-i18n.mjs $(git diff --name-only "
+        '"origin/${{ github.head_ref }}...HEAD")\n\n'
+    )
+    vulnerability = _run_shell_injection_vulnerability(shell=shell)
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Run Shell Injection"
+
+
+def testParseResults_whenMixedBaseAndHeadRefRunShellInjection_keepsFinding() -> None:
+    """A run step mixing base_ref with head_ref stays reported."""
+    shell = '\n          echo "${{ github.base_ref }}" "${{ github.head_ref }}"\n\n'
+    vulnerability = _run_shell_injection_vulnerability(shell=shell)
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Run Shell Injection"
+
+
+def testParseResults_whenOtherRuleWithBaseRefInWorkflow_keepsFinding() -> None:
+    """Another GitHub Actions rule in the same workflow stays reported."""
+    vulnerability = _run_shell_injection_vulnerability(
+        check_id="yaml.github-actions.security.allowed-permissions.allowed-permissions"
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Allowed Permissions"
