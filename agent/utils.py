@@ -491,6 +491,28 @@ _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN = re.compile(
     r")$"
 )
 
+# The upstream docker-compose rule `writable-filesystem-service` flags every
+# service that declares an `image` without `read_only: true`, including test,
+# development and example compose fixtures that are never deployed (for
+# example `docker-compose.swarm.test.yml`, `docker-compose.swarm.testbed.yml`,
+# `docker-compose.swarm.dev.yml` or a compose file in a `*-example`
+# directory). A writable root filesystem is expected in those local and CI
+# harnesses. Only writable-filesystem-service in a non-production compose
+# file is suppressed; production compose files and every other rule stay
+# reportable.
+_WRITABLE_FILESYSTEM_SERVICE_RULE = "writable-filesystem-service"
+_COMPOSE_FILE_NAME_PATTERN = re.compile(
+    r"^(?:docker[-_])?compose(?:[._-][^/]*)?\.ya?ml$", re.IGNORECASE
+)
+_NON_PRODUCTION_COMPOSE_MARKER_PATTERN = re.compile(
+    r"(?:^|[._-])(?:dev(?:elopment)?|tests?|testing|testbed|testimage|examples?)"
+    r"(?:[._-]|$)",
+    re.IGNORECASE,
+)
+_EXAMPLE_COMPOSE_DIRECTORY_PATTERN = re.compile(
+    r"(?:^|/)(?:[^/]*[-_])?examples?/", re.IGNORECASE
+)
+
 # The upstream Trail of Bits Go rule `iterate-over-empty-map` flags a map
 # initialized empty and then iterated with `range`, unless it sees a direct
 # index write, increment, decrement or Unmarshal into the map. Go maps are
@@ -2364,6 +2386,34 @@ def is_non_production_settings_missing_throttle_config(
     return _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN.search(path) is not None
 
 
+def is_non_production_compose_writable_filesystem_service(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress a writable-filesystem-service finding in a non-production compose fixture.
+
+    The upstream docker-compose rule flags every service that declares an
+    ``image`` without ``read_only: true``. Test, development and example
+    compose fixtures (for example ``docker-compose.swarm.test.yml``,
+    ``docker-compose.swarm.testbed.yml``, ``docker-compose.swarm.dev.yml`` or
+    a compose file inside a ``*-example`` directory) are local or CI harnesses,
+    not deployed services, so a writable root filesystem there is expected.
+    Only the writable-filesystem-service rule in a non-production compose
+    file is suppressed; production compose files and every other rule stay
+    reportable.
+    """
+    if (
+        str(vulnerability.get("check_id", "")).split(".")[-1]
+        != _WRITABLE_FILESYSTEM_SERVICE_RULE
+    ):
+        return False
+    filename = path.rsplit("/", 1)[-1]
+    if _COMPOSE_FILE_NAME_PATTERN.match(filename) is None:
+        return False
+    if _EXAMPLE_COMPOSE_DIRECTORY_PATTERN.search(path) is not None:
+        return True
+    return _NON_PRODUCTION_COMPOSE_MARKER_PATTERN.search(filename) is not None
+
+
 def _strip_go_comments_and_literals(source: str) -> str:
     """Blank Go comments and string/rune literals by replacing each with a space."""
     result: list[str] = []
@@ -2746,6 +2796,10 @@ def parse_results(
         ):
             continue
         if is_build_time_codegen_detect_child_process(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_non_production_compose_writable_filesystem_service(
             vulnerability, vulnerability_path or ""
         ):
             continue
