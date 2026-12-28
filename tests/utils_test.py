@@ -7410,17 +7410,14 @@ def testParseResults_whenOtherComposeRuleInExampleDirectory_keepsFinding() -> No
     path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
     vulnerability = _no_new_privileges_vulnerability(
         path,
-        check_id=(
-            "yaml.docker-compose.security.writable-filesystem-service."
-            "writable-filesystem-service"
-        ),
+        check_id="yaml.docker-compose.security.docker-socket.docker-socket",
     )
     json_output = {"results": [vulnerability]}
 
     findings = list(utils.parse_results(json_output))
 
     assert len(findings) == 1
-    assert findings[0].entry.title == "Writable Filesystem Service"
+    assert findings[0].entry.title == "Docker Socket"
 
 
 RUN_SHELL_INJECTION_CHECK_ID = (
