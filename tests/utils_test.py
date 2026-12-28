@@ -7492,3 +7492,233 @@ def testParseResults_whenOtherRuleWithBaseRefInWorkflow_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "Allowed Permissions"
+
+
+WRITABLE_FILESYSTEM_SERVICE_CHECK_ID = "yaml.docker-compose.security.writable-filesystem-service.writable-filesystem-service"
+WRITABLE_FILESYSTEM_SERVICE_LINES = "  testruby:"
+
+
+def _writable_filesystem_service_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = WRITABLE_FILESYSTEM_SERVICE_CHECK_ID,
+    lines: str = WRITABLE_FILESYSTEM_SERVICE_LINES,
+) -> dict[str, Any]:
+    """Build a writable-filesystem-service finding for the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 40, "col": 3},
+        "end": {"line": 40, "col": 11},
+        "extra": {
+            "message": (
+                "Service 'testruby' is running with a writable root filesystem. "
+                "This may allow malicious applications to download and run additional "
+                "payloads, or modify container files. If an application inside a "
+                "container has to save something temporarily consider using a tmpfs. "
+                "Add 'read_only: true' to this service to prevent this."
+            ),
+            "lines": lines,
+            "metadata": {
+                "technology": ["docker-compose"],
+                "impact": "HIGH",
+                "references": [],
+            },
+            "fix": "",
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.testbed.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.dev.yml",
+        "reporting_engine/docker/dockerfiles/docker-compose.swarm.dev.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.testimage.yml",
+        "infra/rabbitmq-cluster-example/docker-compose.yaml",
+        (
+            "/code/ogle_scanning_engine_7fa89157baf0e75ba9147baf7c467eb719fba13d/"
+            "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+        ),
+        "docker-compose.test.yaml",
+        "compose.dev.yml",
+        "docker-compose.development.yml",
+    ],
+)
+def testIsNonProductionComposeWritableFilesystemService_whenNonProductionFixture_returnsTrue(
+    path: str,
+) -> None:
+    """Test, dev and example compose fixtures are not deployed services."""
+    vulnerability = _writable_filesystem_service_vulnerability(path)
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, path)
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.prod.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "docker-compose.override.yml",
+        "compose.yaml",
+        "compose.prod.yaml",
+        "scanning_engine/docker/dockerfiles/docker-compose.device.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.contest.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.test.yml.bak",
+        "infra/examples_old/docker-compose.yaml",
+        "infra/myexamples/docker-compose.yaml",
+        "infra/example-deploy/docker-compose.yaml",
+        "tests/docker-compose.prod.yml",
+        "examples/deployment.yaml",
+        "scanning_engine/docker/dockerfiles/test-values.yaml",
+    ],
+)
+def testIsNonProductionComposeWritableFilesystemService_whenProductionOrLookalike_returnsFalse(
+    path: str,
+) -> None:
+    """Production compose files and lookalike paths remain reportable."""
+    vulnerability = _writable_filesystem_service_vulnerability(path)
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, path)
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    ["writable-filesystem-service", WRITABLE_FILESYSTEM_SERVICE_CHECK_ID],
+)
+def testIsNonProductionComposeWritableFilesystemService_whenBareOrRegistryCheckId_returnsTrue(
+    check_id: str,
+) -> None:
+    """Both the local bare id and the registry id end in writable-filesystem-service."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+    vulnerability = _writable_filesystem_service_vulnerability(path, check_id=check_id)
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, path)
+        is True
+    )
+
+
+def testIsNonProductionComposeWritableFilesystemService_whenOtherRule_returnsFalse() -> (
+    None
+):
+    """Only writable-filesystem-service is suppressed in a non-production compose fixture."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+    vulnerability = _writable_filesystem_service_vulnerability(
+        path,
+        check_id="yaml.docker-compose.security.no-new-privileges.no-new-privileges",
+    )
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, path)
+        is False
+    )
+
+
+def testIsNonProductionComposeWritableFilesystemService_whenPathMissing_returnsFalse() -> (
+    None
+):
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _writable_filesystem_service_vulnerability(None)
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, "")
+        is False
+    )
+
+
+def testIsNonProductionComposeWritableFilesystemService_whenRuleMissing_returnsFalse() -> (
+    None
+):
+    """A missing rule id is never suppressed."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+    vulnerability = _writable_filesystem_service_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, path)
+        is False
+    )
+
+
+def testParseResults_whenNonProductionComposeWritableFilesystemService_suppressesFinding() -> (
+    None
+):
+    """The reported test compose finding is suppressed end to end."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+    json_output = {
+        "results": [_writable_filesystem_service_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenNonProductionComposeFileScan_suppressesFinding() -> None:
+    """A file scan carries the non-production compose path on the top-level output."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+    json_output = {
+        "path": path,
+        "results": [_writable_filesystem_service_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.testbed.yml",
+        "scanning_engine/docker/dockerfiles/docker-compose.swarm.dev.yml",
+        "reporting_engine/docker/dockerfiles/docker-compose.swarm.dev.yml",
+        "infra/rabbitmq-cluster-example/docker-compose.yaml",
+    ],
+)
+def testParseResults_whenComposeRecurrenceFixture_suppressesFinding(path: str) -> None:
+    """Every recurrence compose fixture stays suppressed end to end."""
+    json_output = {
+        "results": [_writable_filesystem_service_vulnerability(path)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenProductionComposeWritableFilesystemService_keepsFinding() -> (
+    None
+):
+    """The same rule in a production compose file remains reported."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.prod.yml"
+    json_output = {
+        "results": [_writable_filesystem_service_vulnerability(path)],
+    }
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Writable Filesystem Service"
+
+
+def testParseResults_whenOtherRuleInNonProductionCompose_keepsFinding() -> None:
+    """Another docker-compose rule in the test compose file stays reported."""
+    path = "scanning_engine/docker/dockerfiles/docker-compose.swarm.test.yml"
+    vulnerability = _writable_filesystem_service_vulnerability(
+        path,
+        check_id="yaml.docker-compose.security.no-new-privileges.no-new-privileges",
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "No New Privileges"
