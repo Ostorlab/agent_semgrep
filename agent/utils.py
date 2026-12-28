@@ -232,6 +232,17 @@ _SAMPLE_KEY_NAME_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# The upstream no-new-privileges rule flags every Docker Compose service without
+# `security_opt: [no-new-privileges:true]`. Example/reference compose fixtures
+# shipped under an example directory (`example/`, `examples/`, or a
+# `*-example`/`*_example` fixture segment such as
+# `infra/rabbitmq-cluster-example/`) are local references, not deployed service
+# definitions, so the hardening requirement does not apply there. Only that rule
+# inside such an example directory is suppressed; production compose
+# deployments, lookalike directories and every other rule stay reportable.
+_NO_NEW_PRIVILEGES_RULE = "no-new-privileges"
+_EXAMPLE_FIXTURE_DIRECTORY_PATH_PATTERN = re.compile(r"(?:^|/)(?:[^/]*[-_])?examples?/")
+
 # The upstream insecure-file-permissions rule flags any group/other execute
 # bit, including the conventional 0755 of an executable script or shim. Its
 # suggested 0644 mode is equally world-readable, so for a file meant to be
@@ -1362,6 +1373,26 @@ def is_example_directory_detected_private_key(
     return filename.endswith(_PRIVATE_KEY_MATERIAL_SUFFIXES) or (
         _SAMPLE_KEY_NAME_PATTERN.search(filename) is not None
     )
+
+
+def is_example_directory_no_new_privileges(
+    vulnerability: dict[str, Any], path: str
+) -> bool:
+    """Suppress a no-new-privileges finding in an example/reference compose fixture.
+
+    The upstream rule flags every Docker Compose service without
+    ``security_opt: [no-new-privileges:true]``, without distinguishing deployed
+    service definitions from example/reference fixtures. A compose file under an
+    example directory (``example/``, ``examples/``, or a ``*-example`` fixture
+    segment such as ``infra/rabbitmq-cluster-example/``) is a local reference,
+    not a deployment, so the hardening requirement does not apply. Only the
+    no-new-privileges rule inside such an example directory is suppressed;
+    production compose deployments, lookalike directories and every other rule
+    stay reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _NO_NEW_PRIVILEGES_RULE:
+        return False
+    return _EXAMPLE_FIXTURE_DIRECTORY_PATH_PATTERN.search(path) is not None
 
 
 def is_firebase_iid_weak_rsa(vulnerability: dict[str, Any], path: str) -> bool:
@@ -2757,6 +2788,10 @@ def parse_results(
         ):
             continue
         if is_example_directory_detected_private_key(
+            vulnerability, vulnerability_path or ""
+        ):
+            continue
+        if is_example_directory_no_new_privileges(
             vulnerability, vulnerability_path or ""
         ):
             continue

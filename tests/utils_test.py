@@ -7222,6 +7222,207 @@ def testParseResults_whenOtherRuleInExampleDirectory_keepsFinding() -> None:
     assert findings[0].entry.title == "Detected Google Api Key"
 
 
+NO_NEW_PRIVILEGES_CHECK_ID = (
+    "yaml.docker-compose.security.no-new-privileges.no-new-privileges"
+)
+NO_NEW_PRIVILEGES_LINES = "  consul:"
+
+
+def _no_new_privileges_vulnerability(
+    path: str | None,
+    *,
+    check_id: str = NO_NEW_PRIVILEGES_CHECK_ID,
+    lines: str = NO_NEW_PRIVILEGES_LINES,
+    service: str = "consul",
+) -> dict[str, Any]:
+    """Build a no-new-privileges finding for the given path."""
+    vulnerability: dict[str, Any] = {
+        "check_id": check_id,
+        "start": {"line": 24, "col": 3},
+        "end": {"line": 24, "col": 9},
+        "extra": {
+            "message": (
+                f"Service '{service}' allows for privilege escalation via "
+                "setuid or setgid binaries. Add 'no-new-privileges:true' in "
+                "'security_opt' to prevent this."
+            ),
+            "lines": lines,
+            "metavars": {"$SERVICE": {"abstract_content": service}},
+            "metadata": {
+                "technology": ["docker-compose"],
+                "impact": "HIGH",
+                "references": [
+                    "https://raesene.github.io/blog/2019/06/01/docker-capabilities-and-no-new-privs/"
+                ],
+            },
+        },
+    }
+    if path is not None:
+        vulnerability["path"] = path
+    return vulnerability
+
+
+def testIsExampleDirectoryNoNewPrivileges_whenReportedExampleFixture_returnsTrue() -> (
+    None
+):
+    """The reported rabbitmq-cluster-example compose fixture is an example."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    vulnerability = _no_new_privileges_vulnerability(path)
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/rabbitmq-cluster-example/docker-compose.yaml",
+        "/code/ogle_reporting_engine_abc123/infra/rabbitmq-cluster-example/docker-compose.yaml",
+        "examples/docker-compose.yaml",
+        "example/docker-compose.yaml",
+        "infra/bus/examples/docker-compose.yaml",
+        "docker-compose-example/docker-compose.yaml",
+        "infra/rabbitmq_example/docker-compose.yaml",
+        "infra/rabbitmq-cluster-examples/compose.yaml",
+    ],
+)
+def testIsExampleDirectoryNoNewPrivileges_whenExampleDirectory_returnsTrue(
+    path: str,
+) -> None:
+    """Example and example-fixture compose directories are suppressed."""
+    vulnerability = _no_new_privileges_vulnerability(path)
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "infra/docker/dockerfiles/docker-compose.swarm.dev.yml",
+        "infra/docker/dockerfiles/docker-compose.swarm.test.yml",
+        "infra/rabbitmq-cluster/docker-compose.yaml",
+        "docker-compose.yaml",
+        "infra/rabbitmq-cluster-example-old/docker-compose.yaml",
+        "infra/rabbitmq-examples_old/docker-compose.yaml",
+        "infra/myexamples/docker-compose.yaml",
+        "infra/example-data/docker-compose.yaml",
+        "infra/notexample/docker-compose.yaml",
+        "infra/sample/docker-compose.yaml",
+        "infra/rabbitmq-cluster-example.yaml",
+    ],
+)
+def testIsExampleDirectoryNoNewPrivileges_whenProductionOrLookalikePath_returnsFalse(
+    path: str,
+) -> None:
+    """Production deployments and lookalike directory names remain reportable."""
+    vulnerability = _no_new_privileges_vulnerability(path)
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, path) is False
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        "no-new-privileges",
+        NO_NEW_PRIVILEGES_CHECK_ID,
+    ],
+)
+def testIsExampleDirectoryNoNewPrivileges_whenBareOrRegistryCheckId_returnsTrue(
+    check_id: str,
+) -> None:
+    """Both the local bare id and the registry id end in no-new-privileges."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    vulnerability = _no_new_privileges_vulnerability(path, check_id=check_id)
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, path) is True
+
+
+def testIsExampleDirectoryNoNewPrivileges_whenOtherRule_returnsFalse() -> None:
+    """Only no-new-privileges is suppressed inside an example directory."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    vulnerability = _no_new_privileges_vulnerability(
+        path,
+        check_id=(
+            "yaml.docker-compose.security.writable-filesystem-service."
+            "writable-filesystem-service"
+        ),
+    )
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, path) is False
+
+
+def testIsExampleDirectoryNoNewPrivileges_whenPathMissing_returnsFalse() -> None:
+    """A finding with no path is never suppressed by the path gate."""
+    vulnerability = _no_new_privileges_vulnerability(
+        "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    )
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, "") is False
+
+
+def testIsExampleDirectoryNoNewPrivileges_whenRuleMissing_returnsFalse() -> None:
+    """A missing rule id is never suppressed."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    vulnerability = _no_new_privileges_vulnerability(path)
+    del vulnerability["check_id"]
+
+    assert utils.is_example_directory_no_new_privileges(vulnerability, path) is False
+
+
+def testParseResults_whenNoNewPrivilegesInExampleFixture_suppressesFinding() -> None:
+    """The reported example compose fixture finding is suppressed end to end."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    json_output = {
+        "results": [
+            _no_new_privileges_vulnerability(path),
+            _no_new_privileges_vulnerability(path, lines="  rabbit:", service="rabbit"),
+        ],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenNoNewPrivilegesFileScanExampleFixture_suppressesFinding() -> (
+    None
+):
+    """A file scan carries the example compose path on the top-level output."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    json_output = {
+        "path": path,
+        "results": [_no_new_privileges_vulnerability(None)],
+    }
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenNoNewPrivilegesInProductionCompose_keepsFinding() -> None:
+    """The same rule in a production compose deployment stays reported."""
+    path = "infra/rabbitmq-cluster/docker-compose.yaml"
+    json_output = {"results": [_no_new_privileges_vulnerability(path)]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "No New Privileges"
+
+
+def testParseResults_whenOtherComposeRuleInExampleDirectory_keepsFinding() -> None:
+    """Another docker-compose rule in an example directory stays reported."""
+    path = "infra/rabbitmq-cluster-example/docker-compose.yaml"
+    vulnerability = _no_new_privileges_vulnerability(
+        path,
+        check_id=(
+            "yaml.docker-compose.security.writable-filesystem-service."
+            "writable-filesystem-service"
+        ),
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Writable Filesystem Service"
+
+
 RUN_SHELL_INJECTION_CHECK_ID = (
     "yaml.github-actions.security.run-shell-injection.run-shell-injection"
 )
