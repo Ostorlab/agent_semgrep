@@ -7653,6 +7653,20 @@ def testIsNonProductionComposeWritableFilesystemService_whenRuleMissing_returnsF
     )
 
 
+def testIsNonProductionComposeWritableFilesystemService_whenLongDotSegmentedNonComposeName_returnsFalse() -> (
+    None
+):
+    """The compose filename pattern must reject a long dot-segmented non-compose
+    basename in linear time instead of backtracking over every partition."""
+    path = "docker-compose." + ".".join(["segment"] * 40) + ".py"
+    vulnerability = _writable_filesystem_service_vulnerability(path)
+
+    assert (
+        utils.is_non_production_compose_writable_filesystem_service(vulnerability, path)
+        is False
+    )
+
+
 def testParseResults_whenNonProductionComposeWritableFilesystemService_suppressesFinding() -> (
     None
 ):

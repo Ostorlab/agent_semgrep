@@ -491,7 +491,7 @@ _NON_PRODUCTION_DJANGO_SETTINGS_PATH_PATTERN = re.compile(
 # reportable.
 _WRITABLE_FILESYSTEM_SERVICE_RULE = "writable-filesystem-service"
 _COMPOSE_FILE_NAME_PATTERN = re.compile(
-    r"^(?:docker[-_])?compose(?:[._-][^/]+)*\.ya?ml$", re.IGNORECASE
+    r"^(?:docker[-_])?compose(?:[._-][^/]*)?\.ya?ml$", re.IGNORECASE
 )
 _NON_PRODUCTION_COMPOSE_MARKER_PATTERN = re.compile(
     r"(?:^|[._-])(?:dev(?:elopment)?|tests?|testing|testbed|testimage|examples?)"
