@@ -578,6 +578,43 @@ _HTTP_RESPONSE_BAD_REQUEST_NAME = "HttpResponseBadRequest"
 # len-all-count rule is suppressed; every other rule stays reportable.
 _LEN_ALL_COUNT_RULE = "len-all-count"
 
+# The upstream express rule `raw-html-format` flags template-literal HTML when
+# request data reaches it, and its sanitizer allowlist only recognizes function
+# names matching `valid|sanitiz`. A common HTML escaper such as `escapeHtml` is
+# therefore treated as unsanitized even when every user-supplied interpolation
+# is escaped. Only raw-html-format template-literal sinks whose interpolations
+# are all `escapeHtml(...)` calls or numeric ID/counter fields and null-checked
+# conditionals, with at least one `escapeHtml(...)` call, are suppressed; raw
+# user-data interpolations, concatenation, util.format() and every other rule
+# stay reportable.
+_RAW_HTML_FORMAT_RULE = "raw-html-format"
+_RAW_HTML_ESCAPE_FUNCTION = "escapeHtml"
+_RAW_HTML_SAFE_NUMERIC_FIELDS = frozenset(
+    {
+        "id",
+        "ids",
+        "answered",
+        "total",
+        "count",
+        "index",
+        "length",
+        "compliance",
+    }
+)
+_RAW_HTML_TAINT_SOURCE_IDENTIFIERS = frozenset(
+    {"req", "request", "query", "body", "params", "cookies", "headers"}
+)
+_JS_PROPERTY_CHAIN_PATTERN = re.compile(
+    r"^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)+$"
+)
+_JS_NUMBER_LITERAL_PATTERN = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)$")
+_JS_NULL_COMPARISON_PATTERN = re.compile(
+    r"^(?P<property>.+?)\s*(?:===|==|!==|!=)\s*(?:null|undefined)$"
+)
+_JS_REVERSED_NULL_COMPARISON_PATTERN = re.compile(
+    r"^(?:null|undefined)\s*(?:===|==|!==|!=)\s*(?P<property>.+?)$"
+)
+
 
 RISK_RATING_MAPPING = {
     "UNKNOWN": vulnerability_mixin.RiskRating.POTENTIALLY,
@@ -2699,6 +2736,319 @@ def is_len_all_count_performance_lint(vulnerability: dict[str, Any]) -> bool:
     return str(vulnerability.get("check_id", "")).split(".")[-1] == _LEN_ALL_COUNT_RULE
 
 
+def _skip_js_string(source: str, index: int) -> int | None:
+    """Return the index after the JS quoted string starting at ``index``."""
+    quote = source[index]
+    index += 1
+    while index < len(source):
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        if char in "\r\n":
+            return None
+        index += 1
+    return None
+
+
+def _skip_js_template_literal(source: str, index: int) -> int | None:
+    """Return the index after the JS template literal starting at ``index``."""
+    index += 1
+    while index < len(source):
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "`":
+            return index + 1
+        if char == "$" and index + 1 < len(source) and source[index + 1] == "{":
+            closing = _find_js_matching_delimiter(source, index + 1, "{", "}")
+            if closing is None:
+                return None
+            index = closing + 1
+            continue
+        index += 1
+    return None
+
+
+def _find_js_matching_delimiter(
+    source: str, start: int, opening: str, closing: str
+) -> int | None:
+    """Return the index of the delimiter matching ``source[start]``."""
+    if start >= len(source) or source[start] != opening:
+        return None
+    depth = 0
+    index = start
+    while index < len(source):
+        char = source[index]
+        if char in ('"', "'"):
+            next_index = _skip_js_string(source, index)
+            if next_index is None:
+                return None
+            index = next_index
+            continue
+        if char == "`":
+            next_index = _skip_js_template_literal(source, index)
+            if next_index is None:
+                return None
+            index = next_index
+            continue
+        if char == "/" and index + 1 < len(source):
+            if source[index + 1] == "/":
+                newline = source.find("\n", index + 2)
+                if newline == -1:
+                    return None
+                index = newline + 1
+                continue
+            if source[index + 1] == "*":
+                comment_end = source.find("*/", index + 2)
+                if comment_end == -1:
+                    return None
+                index = comment_end + 2
+                continue
+        if char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _template_literal_interpolations(template: str) -> list[str] | None:
+    """Extract the top-level JS template-literal interpolation expressions."""
+    if len(template) < 2 or template[0] != "`" or template[-1] != "`":
+        return None
+    expressions: list[str] = []
+    index = 1
+    end = len(template) - 1
+    while index < end:
+        char = template[index]
+        if char == "\\":
+            decoded = _decode_template_literal_escape(template, index)
+            if decoded is None:
+                return None
+            _, next_index = decoded
+            if next_index > end:
+                return None
+            index = next_index
+            continue
+        if char == "$" and index + 1 < end and template[index + 1] == "{":
+            closing = _find_js_matching_delimiter(template, index + 1, "{", "}")
+            if closing is None or closing > end:
+                return None
+            expressions.append(template[index + 2 : closing])
+            index = closing + 1
+            continue
+        if char == "`":
+            return None
+        index += 1
+    return expressions
+
+
+def _is_escape_html_call(expression: str) -> bool:
+    """Return True when the expression is exactly an ``escapeHtml(...)`` call."""
+    stripped = expression.strip()
+    function_name = _RAW_HTML_ESCAPE_FUNCTION
+    if stripped.startswith(function_name) is False:
+        return False
+    index = len(function_name)
+    if index < len(stripped) and (
+        stripped[index].isalnum() or stripped[index] in {"_", "$"}
+    ):
+        return False
+    while index < len(stripped) and stripped[index].isspace():
+        index += 1
+    if index >= len(stripped) or stripped[index] != "(":
+        return False
+    closing = _find_js_matching_delimiter(stripped, index, "(", ")")
+    return closing == len(stripped) - 1
+
+
+def _is_js_string_literal(expression: str) -> bool:
+    """Return True when the expression is a single JS quoted string literal."""
+    if len(expression) < 2 or expression[0] not in ('"', "'"):
+        return False
+    return _skip_js_string(expression, 0) == len(expression)
+
+
+def _is_safe_raw_html_property_expression(expression: str) -> bool:
+    """Return True for a property chain ending in a numeric ID/counter field."""
+    stripped = expression.strip()
+    if _JS_PROPERTY_CHAIN_PATTERN.fullmatch(stripped) is None:
+        return False
+    segments = re.split(r"\s*\.\s*", stripped)
+    if any(segment in _RAW_HTML_TAINT_SOURCE_IDENTIFIERS for segment in segments):
+        return False
+    return segments[-1] in _RAW_HTML_SAFE_NUMERIC_FIELDS
+
+
+def _is_null_comparison_of_safe_raw_html_property(expression: str) -> bool:
+    """Return True for a null/undefined check on a safe numeric property."""
+    stripped = expression.strip()
+    for pattern in (
+        _JS_NULL_COMPARISON_PATTERN,
+        _JS_REVERSED_NULL_COMPARISON_PATTERN,
+    ):
+        match = pattern.fullmatch(stripped)
+        if match is not None:
+            return _is_safe_raw_html_property_expression(match.group("property"))
+    return False
+
+
+def _split_js_ternary(expression: str) -> tuple[str, str, str] | None:
+    """Split a top-level JS conditional into condition, consequent and alternate."""
+    question_index: int | None = None
+    nested_questions = 0
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    index = 0
+    while index < len(expression):
+        char = expression[index]
+        if char in ('"', "'"):
+            next_index = _skip_js_string(expression, index)
+            if next_index is None:
+                return None
+            index = next_index
+            continue
+        if char == "`":
+            next_index = _skip_js_template_literal(expression, index)
+            if next_index is None:
+                return None
+            index = next_index
+            continue
+        if char == "/" and index + 1 < len(expression):
+            if expression[index + 1] == "/":
+                newline = expression.find("\n", index + 2)
+                if newline == -1:
+                    return None
+                index = newline + 1
+                continue
+            if expression[index + 1] == "*":
+                comment_end = expression.find("*/", index + 2)
+                if comment_end == -1:
+                    return None
+                index = comment_end + 2
+                continue
+        if char == "(":
+            paren_depth += 1
+        elif char == ")":
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
+        elif char == "[":
+            bracket_depth += 1
+        elif char == "]":
+            if bracket_depth == 0:
+                return None
+            bracket_depth -= 1
+        elif char == "{":
+            brace_depth += 1
+        elif char == "}":
+            if brace_depth == 0:
+                return None
+            brace_depth -= 1
+        elif paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+            if char == "?":
+                next_char = expression[index + 1] if index + 1 < len(expression) else ""
+                previous_char = expression[index - 1] if index > 0 else ""
+                if next_char not in {"?", "."} and previous_char != "?":
+                    if question_index is None:
+                        question_index = index
+                    else:
+                        nested_questions += 1
+            elif char == ":" and question_index is not None:
+                if nested_questions == 0:
+                    return (
+                        expression[:question_index].strip(),
+                        expression[question_index + 1 : index].strip(),
+                        expression[index + 1 :].strip(),
+                    )
+                nested_questions -= 1
+        index += 1
+    return None
+
+
+def _template_interpolations_safe(
+    expressions: list[str],
+) -> tuple[bool, bool]:
+    """Return (all safe, uses escapeHtml) for a list of interpolations."""
+    has_escape_html = False
+    for expression in expressions:
+        is_safe, uses_escape_html = _raw_html_safe_interpolation(expression)
+        if is_safe is False:
+            return False, False
+        has_escape_html = has_escape_html or uses_escape_html
+    return True, has_escape_html
+
+
+def _raw_html_safe_interpolation(expression: str) -> tuple[bool, bool]:
+    """Return (is safe, uses escapeHtml) for one interpolation expression."""
+    stripped = expression.strip()
+    if stripped == "":
+        return False, False
+    if _is_escape_html_call(stripped):
+        return True, True
+    if _JS_NUMBER_LITERAL_PATTERN.fullmatch(stripped) is not None:
+        return True, False
+    if _is_safe_raw_html_property_expression(stripped):
+        return True, False
+    if _is_js_string_literal(stripped):
+        return True, False
+    if stripped[0] == "(" and stripped[-1] == ")":
+        closing = _find_js_matching_delimiter(stripped, 0, "(", ")")
+        if closing == len(stripped) - 1:
+            return _raw_html_safe_interpolation(stripped[1:-1])
+    if stripped[0] == "`":
+        inner_expressions = _template_literal_interpolations(stripped)
+        if inner_expressions is not None:
+            return _template_interpolations_safe(inner_expressions)
+    ternary_parts = _split_js_ternary(stripped)
+    if ternary_parts is not None:
+        condition, consequent, alternate = ternary_parts
+        if _is_null_comparison_of_safe_raw_html_property(condition) is False:
+            return False, False
+        consequent_safe, consequent_escape_html = _raw_html_safe_interpolation(
+            consequent
+        )
+        alternate_safe, alternate_escape_html = _raw_html_safe_interpolation(alternate)
+        return (
+            consequent_safe and alternate_safe,
+            consequent_escape_html or alternate_escape_html,
+        )
+    return False, False
+
+
+def is_escaped_template_literal_raw_html_format(
+    vulnerability: dict[str, Any],
+) -> bool:
+    """Suppress a raw-html-format finding for an escaped template literal.
+
+    The upstream express raw-html-format taint rule recognizes sanitizer calls
+    only when the function name matches ``valid|sanitiz``, so common HTML
+    escapers such as ``escapeHtml`` are treated as unsanitized. Suppress only a
+    raw-html-format template-literal sink whose interpolations are all either
+    ``escapeHtml(...)`` calls or plain numeric ID/counter fields and
+    null-checked conditionals, with at least one ``escapeHtml(...)`` call. Raw
+    user-data interpolations, concatenation, util.format() and every other rule
+    stay reportable.
+    """
+    if str(vulnerability.get("check_id", "")).split(".")[-1] != _RAW_HTML_FORMAT_RULE:
+        return False
+    source = _matched_source(vulnerability, allow_multiline=True)
+    if source is None:
+        return False
+    expressions = _template_literal_interpolations(source)
+    if expressions is None or len(expressions) == 0:
+        return False
+    is_safe, has_escape_html = _template_interpolations_safe(expressions)
+    return is_safe and has_escape_html
+
+
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
 
 
@@ -2812,6 +3162,8 @@ def parse_results(
         if is_prose_mention_insecure_websocket(vulnerability):
             continue
         if is_escaped_template_literal_detect_non_literal_regexp(vulnerability):
+            continue
+        if is_escaped_template_literal_raw_html_format(vulnerability):
             continue
         if is_pickle_serialization_avoid_pickle(vulnerability):
             continue
