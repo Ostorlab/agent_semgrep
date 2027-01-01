@@ -8090,6 +8090,28 @@ def testIsEscapedTemplateLiteralRawHtmlFormat_whenBoundsMalformed_returnsFalse()
     assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        pytest.param(
+            "`<p>${" + "(" * 2000 + "escapeHtml(title)" + ")" * 2000 + "}</p>`",
+            id="nested-parens",
+        ),
+        pytest.param(
+            "`<p>${" + "`${" * 600 + "escapeHtml(title)" + "}`" * 600 + "}</p>`",
+            id="nested-templates",
+        ),
+    ],
+)
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenDeeplyNested_returnsFalse(
+    template: str,
+) -> None:
+    """Deeply nested expressions decline suppression instead of raising."""
+    vulnerability = _raw_html_format_vulnerability(template)
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
 def testParseResults_whenEscapedTemplateRawHtmlFormat_suppressesFinding() -> None:
     """The reported escaped HTML template finding is suppressed end to end."""
     json_output = {"results": [_raw_html_format_vulnerability()]}

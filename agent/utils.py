@@ -2773,6 +2773,32 @@ def _skip_js_template_literal(source: str, index: int) -> int | None:
     return None
 
 
+def _skip_js_non_code(source: str, index: int) -> int | None:
+    """Return the index after JS non-code starting at ``index``.
+
+    Skips a string literal, template literal, line comment or block comment.
+    Returns ``index`` unchanged when ``source[index]`` does not start one, and
+    ``None`` when the literal or comment is unterminated.
+    """
+    char = source[index]
+    if char in ('"', "'"):
+        return _skip_js_string(source, index)
+    if char == "`":
+        return _skip_js_template_literal(source, index)
+    if char == "/" and index + 1 < len(source):
+        if source[index + 1] == "/":
+            newline = source.find("\n", index + 2)
+            if newline == -1:
+                return None
+            return newline + 1
+        if source[index + 1] == "*":
+            comment_end = source.find("*/", index + 2)
+            if comment_end == -1:
+                return None
+            return comment_end + 2
+    return index
+
+
 def _find_js_matching_delimiter(
     source: str, start: int, opening: str, closing: str
 ) -> int | None:
@@ -2783,31 +2809,12 @@ def _find_js_matching_delimiter(
     index = start
     while index < len(source):
         char = source[index]
-        if char in ('"', "'"):
-            next_index = _skip_js_string(source, index)
-            if next_index is None:
-                return None
+        next_index = _skip_js_non_code(source, index)
+        if next_index is None:
+            return None
+        if next_index != index:
             index = next_index
             continue
-        if char == "`":
-            next_index = _skip_js_template_literal(source, index)
-            if next_index is None:
-                return None
-            index = next_index
-            continue
-        if char == "/" and index + 1 < len(source):
-            if source[index + 1] == "/":
-                newline = source.find("\n", index + 2)
-                if newline == -1:
-                    return None
-                index = newline + 1
-                continue
-            if source[index + 1] == "*":
-                comment_end = source.find("*/", index + 2)
-                if comment_end == -1:
-                    return None
-                index = comment_end + 2
-                continue
         if char == opening:
             depth += 1
         elif char == closing:
@@ -2909,31 +2916,12 @@ def _split_js_ternary(expression: str) -> tuple[str, str, str] | None:
     index = 0
     while index < len(expression):
         char = expression[index]
-        if char in ('"', "'"):
-            next_index = _skip_js_string(expression, index)
-            if next_index is None:
-                return None
+        next_index = _skip_js_non_code(expression, index)
+        if next_index is None:
+            return None
+        if next_index != index:
             index = next_index
             continue
-        if char == "`":
-            next_index = _skip_js_template_literal(expression, index)
-            if next_index is None:
-                return None
-            index = next_index
-            continue
-        if char == "/" and index + 1 < len(expression):
-            if expression[index + 1] == "/":
-                newline = expression.find("\n", index + 2)
-                if newline == -1:
-                    return None
-                index = newline + 1
-                continue
-            if expression[index + 1] == "*":
-                comment_end = expression.find("*/", index + 2)
-                if comment_end == -1:
-                    return None
-                index = comment_end + 2
-                continue
         if char == "(":
             paren_depth += 1
         elif char == ")":
@@ -3039,14 +3027,17 @@ def is_escaped_template_literal_raw_html_format(
     """
     if str(vulnerability.get("check_id", "")).split(".")[-1] != _RAW_HTML_FORMAT_RULE:
         return False
-    source = _matched_source(vulnerability, allow_multiline=True)
-    if source is None:
+    try:
+        source = _matched_source(vulnerability, allow_multiline=True)
+        if source is None:
+            return False
+        expressions = _template_literal_interpolations(source)
+        if expressions is None or len(expressions) == 0:
+            return False
+        is_safe, has_escape_html = _template_interpolations_safe(expressions)
+        return is_safe and has_escape_html
+    except (RecursionError, MemoryError):
         return False
-    expressions = _template_literal_interpolations(source)
-    if expressions is None or len(expressions) == 0:
-        return False
-    is_safe, has_escape_html = _template_interpolations_safe(expressions)
-    return is_safe and has_escape_html
 
 
 _RULE_RECOMMENDATIONS_PATH = pathlib.Path(__file__).parent / "rule_recommendations.json"
