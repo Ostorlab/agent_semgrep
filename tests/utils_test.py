@@ -7934,3 +7934,209 @@ def testParseResults_whenOtherRuleInNonProductionCompose_keepsFinding() -> None:
 
     assert len(findings) == 1
     assert findings[0].entry.title == "No New Privileges"
+
+
+RAW_HTML_FORMAT_CHECK_ID = (
+    "javascript.express.security.injection.raw-html-format.raw-html-format"
+)
+RAW_HTML_FORMAT_TICKET_TEMPLATE = (
+    '`<p>This report was generated from the <a href="/assessments/${a.id}">'
+    "${escapeHtml(a.title)}</a> assessment (questionnaire <strong>"
+    "${escapeHtml(a.questionnaire.title)}</strong>, ${escapeHtml(fw)}) for "
+    "${escapeHtml(client.name)}.</p><p>${prog.answered} of ${prog.total} "
+    "questions completed. Overall compliance: <strong>"
+    "${prog.compliance == null ? 'n/a' : `${prog.compliance}%`}</strong>.</p>`"
+)
+RAW_HTML_FORMAT_TICKET_LINES = (
+    "narratives: [{ id: newId(), title: 'Assessment Summary', body: "
+    f"{RAW_HTML_FORMAT_TICKET_TEMPLATE}, tags: [], source: 'assessment' }}],"
+)
+
+
+def _raw_html_format_vulnerability(
+    template: str = RAW_HTML_FORMAT_TICKET_TEMPLATE,
+    *,
+    lines: str | None = None,
+    check_id: str = RAW_HTML_FORMAT_CHECK_ID,
+) -> dict[str, Any]:
+    """Build a raw-html-format finding whose match span covers ``template``."""
+    if lines is None:
+        lines = (
+            RAW_HTML_FORMAT_TICKET_LINES
+            if template == RAW_HTML_FORMAT_TICKET_TEMPLATE
+            else f"const body = {template};"
+        )
+    start_col = lines.index(template) + 1
+    return {
+        "check_id": check_id,
+        "start": {"line": 632, "col": start_col},
+        "end": {"line": 632, "col": start_col + len(template)},
+        "path": "server/routes/assessments.js",
+        "extra": {
+            "lines": lines,
+            "message": (
+                "User data flows into the host portion of this manually-constructed "
+                "HTML. This can introduce a Cross-Site-Scripting (XSS) vulnerability "
+                "if this comes from user-provided input. Consider using a "
+                "sanitization library such as DOMPurify to sanitize the HTML within."
+            ),
+            "metadata": {
+                "technology": ["express"],
+                "impact": "MEDIUM",
+                "references": [],
+            },
+            "severity": "WARNING",
+        },
+    }
+
+
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenTicketSnippet_returnsTrue() -> None:
+    """The ticket template escapes every user-supplied text interpolation."""
+    vulnerability = _raw_html_format_vulnerability()
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        RAW_HTML_FORMAT_TICKET_TEMPLATE,
+        "`<p>${escapeHtml(title)}</p>`",
+        "`<p>${escapeHtml( title )}</p>`",
+        "`<p>${escapeHtml(a.title)} ${a.id}</p>`",
+        "`<p>${escapeHtml(a.title)} ${prog.compliance === null ? 'n/a' : `${prog.compliance}%`}</p>`",
+        "`<p>${escapeHtml(a.title)} ${null !== prog.compliance ? `${prog.compliance}%` : 'n/a'}</p>`",
+        "`<p>${prog.compliance == null ? escapeHtml(fallback) : `${prog.compliance}%`}</p>`",
+        "`<p>${0} ${1.5} ${(escapeHtml(title))}</p>`",
+    ],
+)
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenEscapedTemplate_returnsTrue(
+    template: str,
+) -> None:
+    """Escaped text plus numeric IDs, counters and null-checked conditionals is safe."""
+    vulnerability = _raw_html_format_vulnerability(template)
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is True
+
+
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenBareCheckId_returnsTrue() -> None:
+    """Local opengrep output uses the bare raw-html-format rule id."""
+    vulnerability = _raw_html_format_vulnerability(check_id="raw-html-format")
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is True
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "`<p>${escapeHtml(a.title)} ${client.name}</p>`",
+        "`<p>${escapeHtml(a.title)} ${req.query.title}</p>`",
+        "`<p>${escapeHtml(a.title)} ${req.query.id}</p>`",
+        "`<p>${escapeHtml(a.title)} ${request.body.count}</p>`",
+        "`<p>${escapeHtml(a.title)} ${a.title}</p>`",
+        "`<p>${escapeHtml(a.title) + rawHtml}</p>`",
+        "`<p>${escapeHtml(a.title).trim()}</p>`",
+        "`<p>${helper.escapeHtml(a.title)}</p>`",
+        "`<p>${escapeHtml(a.title)} ${prog.compliance == null ? 'n/a' : client.name}</p>`",
+        "`<p>${prog.compliance ? escapeHtml(a.title) : 'n/a'}</p>`",
+        "`<p>${a.id}</p>`",
+        "`<p>${escapeHtml(a.title)} ${escapingHelper(a.title)}</p>`",
+        "`<p>${escapeHtml(a.title)} ${`${client.name}`}</p>`",
+        "`<p>${escapeHtml(a.title)} ${prog.compliance == null ? client.name : 'n/a'}</p>`",
+        "`<p>${prog.compliance == null ? 'n/a' : `${prog.compliance}%`}</p>`",
+    ],
+)
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenRawOrCompoundInterpolation_returnsFalse(
+    template: str,
+) -> None:
+    """Raw user data, unsupported calls and untrusted conditionals stay reportable."""
+    vulnerability = _raw_html_format_vulnerability(template)
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenConcatenation_returnsFalse() -> None:
+    """A concatenated raw-HTML sink is not a template literal and stays reported."""
+    template = '"<p>" + escapeHtml(a.title) + "</p>"'
+    vulnerability = _raw_html_format_vulnerability(template)
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenOtherRule_returnsFalse() -> None:
+    """Another rule using the same template stays reportable."""
+    vulnerability = _raw_html_format_vulnerability(
+        check_id="javascript.express.security.injection.other-rule.other-rule"
+    )
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenExtraMissing_returnsFalse() -> None:
+    """Missing evidence is never suppressed."""
+    vulnerability = _raw_html_format_vulnerability()
+    del vulnerability["extra"]
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenBoundsMalformed_returnsFalse() -> (
+    None
+):
+    """Malformed match bounds are never suppressed."""
+    vulnerability = _raw_html_format_vulnerability()
+    vulnerability["start"]["col"] = 0
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        pytest.param(
+            "`<p>${" + "(" * 2000 + "escapeHtml(title)" + ")" * 2000 + "}</p>`",
+            id="nested-parens",
+        ),
+        pytest.param(
+            "`<p>${" + "`${" * 600 + "escapeHtml(title)" + "}`" * 600 + "}</p>`",
+            id="nested-templates",
+        ),
+    ],
+)
+def testIsEscapedTemplateLiteralRawHtmlFormat_whenDeeplyNested_returnsFalse(
+    template: str,
+) -> None:
+    """Deeply nested expressions decline suppression instead of raising."""
+    vulnerability = _raw_html_format_vulnerability(template)
+
+    assert utils.is_escaped_template_literal_raw_html_format(vulnerability) is False
+
+
+def testParseResults_whenEscapedTemplateRawHtmlFormat_suppressesFinding() -> None:
+    """The reported escaped HTML template finding is suppressed end to end."""
+    json_output = {"results": [_raw_html_format_vulnerability()]}
+
+    assert list(utils.parse_results(json_output)) == []
+
+
+def testParseResults_whenRawInterpolationInEscapedTemplate_keepsFinding() -> None:
+    """A raw user-data interpolation in the same template keeps the finding."""
+    template = "`<p>${escapeHtml(a.title)} ${client.name}</p>`"
+    json_output = {"results": [_raw_html_format_vulnerability(template)]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
+    assert findings[0].entry.title == "Raw Html Format"
+
+
+def testParseResults_whenOtherRuleWithEscapedTemplate_keepsFinding() -> None:
+    """Another rule on the escaped template remains reported."""
+    vulnerability = _raw_html_format_vulnerability(
+        check_id="javascript.express.security.injection.other-rule.other-rule"
+    )
+    json_output = {"results": [vulnerability]}
+
+    findings = list(utils.parse_results(json_output))
+
+    assert len(findings) == 1
